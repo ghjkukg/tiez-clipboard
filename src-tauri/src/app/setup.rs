@@ -372,6 +372,7 @@ pub struct StartupSettings {
     pub paste_mode: String,
     pub long_text_threshold_chars: u64,
     pub sync_auto_copy: bool,
+    pub respect_concealed: bool,
 }
 
 pub(crate) fn load_settings(repo: &impl SettingsRepository) -> StartupSettings {
@@ -561,6 +562,12 @@ pub(crate) fn load_settings(repo: &impl SettingsRepository) -> StartupSettings {
             .flatten()
             .map(|v| v == "true")
             .unwrap_or(false),
+        respect_concealed: repo
+            .get("app.respect_concealed")
+            .ok()
+            .flatten()
+            .map(|v| v != "false")
+            .unwrap_or(true),
     }
 }
 
@@ -657,6 +664,7 @@ pub(crate) fn settings_state_from(s: &StartupSettings) -> SettingsState {
         paste_mode: std::sync::Mutex::new(s.paste_mode.clone()),
         long_text_threshold_chars: std::sync::atomic::AtomicU64::new(s.long_text_threshold_chars),
         sync_auto_copy: AtomicBool::new(s.sync_auto_copy),
+        respect_concealed: AtomicBool::new(s.respect_concealed),
     }
 }
 

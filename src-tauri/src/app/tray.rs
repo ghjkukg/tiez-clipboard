@@ -7,6 +7,7 @@
 //! pause changes.
 
 use std::sync::atomic::Ordering;
+use std::sync::Mutex;
 
 use tauri::image::Image;
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
@@ -27,6 +28,19 @@ const PAUSED_ICON_ALPHA: f32 = 0.4;
 /// Events the main window listens for (App.tsx).
 pub const EVENT_OPEN_SETTINGS: &str = "tray-open-settings";
 pub const EVENT_CHECK_UPDATE: &str = "tray-check-update";
+pub const EVENT_PLUGIN_TRAY_CLICK: &str = "plugin-tray-click";
+
+/// Tray items registered by frontend plugins (TieZ.registerTrayItem):
+/// (id, label). Replaced wholesale on every plugin (re)load, so disabling
+/// a plugin removes its items. Ids are namespaced `plugin:<file>:<id>`.
+static PLUGIN_TRAY_ITEMS: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+
+pub fn set_plugin_tray_items<R: Runtime>(app: &AppHandle<R>, items: Vec<(String, String)>) {
+    if let Ok(mut slot) = PLUGIN_TRAY_ITEMS.lock() {
+        *slot = items.into_iter().take(20).collect();
+    }
+    refresh(app);
+}
 
 struct Labels {
     open: &'static str,
@@ -34,6 +48,7 @@ struct Labels {
     settings: &'static str,
     check_update: &'static str,
     help: &'static str,
+    restart: &'static str,
     quit: &'static str,
     tooltip: &'static str,
     tooltip_paused: &'static str,
@@ -47,6 +62,7 @@ fn labels(language: &str) -> Labels {
             settings: "Settings…",
             check_update: "Check for Updates…",
             help: "Help",
+            restart: "Restart TieZ",
             quit: "Quit TieZ",
             tooltip: "TieZ",
             tooltip_paused: "TieZ (recording paused)",
@@ -57,6 +73,7 @@ fn labels(language: &str) -> Labels {
             settings: "設定…",
             check_update: "檢查更新…",
             help: "使用說明",
+            restart: "重新啟動 TieZ",
             quit: "結束 TieZ",
             tooltip: "TieZ",
             tooltip_paused: "TieZ（已暫停記錄）",
@@ -67,6 +84,7 @@ fn labels(language: &str) -> Labels {
             settings: "设置…",
             check_update: "检查更新…",
             help: "使用帮助",
+            restart: "重启软件",
             quit: "退出 TieZ",
             tooltip: "TieZ",
             tooltip_paused: "TieZ（已暂停记录）",
@@ -172,22 +190,33 @@ fn build_menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
     let settings = item_with_shortcut(app, "settings", l.settings, settings_shortcut)?;
     let check_update = MenuItem::with_id(app, "check_update", l.check_update, true, None::<&str>)?;
     let help = MenuItem::with_id(app, "help", l.help, true, None::<&str>)?;
+    let restart = MenuItem::with_id(app, "restart", l.restart, true, None::<&str>)?;
     let quit = item_with_shortcut(app, "quit", l.quit, quit_shortcut)?;
 
-    Menu::with_items(
-        app,
-        &[
-            &open,
-            &PredefinedMenuItem::separator(app)?,
-            &pause,
-            &PredefinedMenuItem::separator(app)?,
-            &settings,
-            &check_update,
-            &help,
-            &PredefinedMenuItem::separator(app)?,
-            &quit,
-        ],
-    )
+    let plugin_items: Vec<MenuItem<R>> = PLUGIN_TRAY_ITEMS
+        .lock()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|(id, label)| {
+                    MenuItem::with_id(app, id.as_str(), label.as_str(), true, None::<&str>).ok()
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let sep1 = PredefinedMenuItem::separator(app)?;
+    let sep2 = PredefinedMenuItem::separator(app)?;
+    let sep3 = PredefinedMenuItem::separator(app)?;
+    let mut items: Vec<&dyn tauri::menu::IsMenuItem<R>> = vec![
+        &open, &sep1, &pause, &sep2, &settings, &check_update, &help,
+    ];
+    for item in &plugin_items {
+        items.push(item);
+    }
+    items.push(&sep3);
+    items.push(&restart);
+    items.push(&quit);
+    Menu::with_items(app, &items)
 }
 
 /// The tray icon, dimmed while recording is paused.
@@ -255,6 +284,10 @@ fn on_menu_event(app: &AppHandle, id: &str) {
         "help" => {
             use tauri_plugin_opener::OpenerExt;
             let _ = app.opener().open_url(HELP_URL, None::<&str>);
+        }
+        "restart" => crate::app::commands::relaunch(app.clone()),
+        id if id.starts_with("plugin:") => {
+            let _ = app.emit(EVENT_PLUGIN_TRAY_CLICK, id.to_string());
         }
         "quit" => crate::app::light_mode::request_app_exit(app),
         _ => {}
