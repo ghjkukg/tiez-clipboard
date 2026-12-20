@@ -33,6 +33,7 @@ export const useAppActions = ({
       try {
         await invoke("save_setting", { key, value });
         const mqttKeys = [
+          "mqtt_mode",
           "mqtt_enabled",
           "mqtt_server",
           "mqtt_port",
