@@ -433,17 +433,18 @@ pub fn start_clipboard_monitor(app_handle: AppHandle) {
             .map(|s| s.respect_concealed.load(std::sync::atomic::Ordering::Relaxed))
             .unwrap_or(true);
         #[cfg(target_os = "macos")]
-        if respect_concealed
-            && crate::infrastructure::macos_api::clipboard::is_clipboard_marked_private()
-        {
-            return;
-        }
+        let concealed = crate::infrastructure::macos_api::clipboard::is_clipboard_marked_private();
         #[cfg(target_os = "windows")]
-        if respect_concealed
-            && crate::infrastructure::windows_api::win_clipboard::is_clipboard_marked_private()
-        {
+        let concealed =
+            crate::infrastructure::windows_api::win_clipboard::is_clipboard_marked_private();
+        #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+        let concealed = false;
+        // With an onCapture plugin active, concealed content reaches the
+        // pipeline so the plugin can decide; otherwise respect the marker.
+        if respect_concealed && concealed && !pipeline::plugin_capture_active() {
             return;
         }
+        pipeline::LAST_CAPTURE_CONCEALED.store(concealed, std::sync::atomic::Ordering::Relaxed);
 
         // Initialize clipboard for this thread
         #[cfg(not(target_os = "macos"))]
@@ -1321,7 +1322,10 @@ pub fn clipboard_image_fallback_data_url() -> Option<String> {
     None
 }
 
-pub use pipeline::{ClipboardData, ClipboardPipeline, PipelineContext};
+pub use pipeline::{
+    plugin_capture_active, plugin_capture_respond, set_plugin_capture_active, ClipboardData,
+    ClipboardPipeline, PipelineContext,
+};
 pub use utils::{
     app_likely_word_processor, attach_rich_image_fallback, attach_rich_named_formats,
     build_clipboard_text_fingerprint, build_entry_preview, build_exact_paste_html,

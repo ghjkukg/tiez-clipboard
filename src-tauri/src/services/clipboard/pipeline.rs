@@ -8,7 +8,9 @@ use crate::infrastructure::macos_api::window::get_active_app_snapshot;
 #[cfg(target_os = "windows")]
 use crate::infrastructure::windows_api::window_tracker::get_clipboard_source_app_info;
 use crate::services::clipboard::utils::*;
-use std::sync::atomic::Ordering;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager};
 
@@ -78,6 +80,110 @@ pub trait PipelineStage {
     fn process(&self, context: &mut PipelineContext);
 }
 
+// --- Plugin capture interception (TieZ.onCapture) ---
+// When any enabled plugin registered onCapture, the frontend flips
+// PLUGIN_CAPTURE_ACTIVE. Text captures then emit `plugin-capture-request`
+// and wait up to 300ms for `plugin_capture_respond`; on timeout/error the
+// capture proceeds exactly as before (never lose data, never drag copy).
+static PLUGIN_CAPTURE_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Concealed flag of the capture currently being processed (set by the
+/// monitor on the same thread right before the pipeline runs).
+pub static LAST_CAPTURE_CONCEALED: AtomicBool = AtomicBool::new(false);
+static CAPTURE_SEQ: AtomicU64 = AtomicU64::new(1);
+fn pending_captures() -> &'static Mutex<HashMap<u64, mpsc::Sender<(String, Option<String>)>>> {
+    static PENDING: OnceLock<Mutex<HashMap<u64, mpsc::Sender<(String, Option<String>)>>>> =
+        OnceLock::new();
+    PENDING.get_or_init(|| Mutex::new(HashMap::new()))
+}
+fn capture_last_ping() -> &'static Mutex<Option<std::time::Instant>> {
+    static PING: OnceLock<Mutex<Option<std::time::Instant>>> = OnceLock::new();
+    PING.get_or_init(|| Mutex::new(None))
+}
+pub fn set_plugin_capture_active(active: bool) {
+    PLUGIN_CAPTURE_ACTIVE.store(active, Ordering::Relaxed);
+    if active {
+        if let Ok(mut ping) = capture_last_ping().lock() {
+            *ping = Some(std::time::Instant::now());
+        }
+    }
+}
+/// Active only while the frontend heartbeat is fresh (<15s). If the window
+/// is hidden/released (light mode) or the frontend died, capture must not
+/// wait 300ms on every copy — it falls back to the pre-plugin behaviour.
+pub fn plugin_capture_active() -> bool {
+    if !PLUGIN_CAPTURE_ACTIVE.load(Ordering::Relaxed) {
+        return false;
+    }
+    capture_last_ping()
+        .lock()
+        .map(|ping| ping.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(15)))
+        .unwrap_or(false)
+}
+pub fn plugin_capture_respond(id: u64, action: String, text: Option<String>) {
+    if let Ok(mut map) = pending_captures().lock() {
+        if let Some(tx) = map.remove(&id) {
+            let _ = tx.send((action, text));
+        }
+    }
+}
+
+pub struct PluginCaptureStage;
+impl PipelineStage for PluginCaptureStage {
+    fn process(&self, ctx: &mut PipelineContext) {
+        let concealed = LAST_CAPTURE_CONCEALED.swap(false, Ordering::Relaxed);
+        if !plugin_capture_active() {
+            return;
+        }
+        let (text, content_type) = match &ctx.data {
+            ClipboardData::Text(t) => (t.clone(), "text"),
+            ClipboardData::RichText { text, .. } => (text.clone(), "rich_text"),
+            _ => return, // images/files: not interceptable in v1
+        };
+        if text.len() > 1024 * 1024 {
+            return; // huge text: don't ship it to the frontend
+        }
+        let id = CAPTURE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = mpsc::channel();
+        if let Ok(mut map) = pending_captures().lock() {
+            map.insert(id, tx);
+        } else {
+            return;
+        }
+        let payload = serde_json::json!({
+            "id": id, "text": text, "concealed": concealed,
+            "sourceApp": ctx.source_app, "contentType": content_type,
+        });
+        // Default on any failure = pre-plugin behaviour: concealed content
+        // is dropped when respect_concealed is on, everything else kept.
+        let respect_concealed = ctx
+            .app_handle
+            .try_state::<SettingsState>()
+            .map(|s| s.respect_concealed.load(Ordering::Relaxed))
+            .unwrap_or(true);
+        let fallback_drop = concealed && respect_concealed;
+        if ctx.app_handle.emit("plugin-capture-request", payload).is_err() {
+            if let Ok(mut map) = pending_captures().lock() { map.remove(&id); }
+            if fallback_drop { ctx.should_stop = true; }
+            return;
+        }
+        match rx.recv_timeout(std::time::Duration::from_millis(300)) {
+            Ok((action, new_text)) => {
+                if action == "drop" {
+                    ctx.should_stop = true;
+                } else if let Some(new_text) = new_text {
+                    if new_text != text && new_text.len() <= 8 * 1024 * 1024 {
+                        ctx.data = ClipboardData::Text(new_text);
+                    }
+                }
+            }
+            Err(_) => {
+                if let Ok(mut map) = pending_captures().lock() { map.remove(&id); }
+                if fallback_drop { ctx.should_stop = true; }
+            }
+        }
+    }
+}
+
 pub struct ClipboardPipeline {
     stages: Vec<Box<dyn PipelineStage + Send + Sync>>,
 }
@@ -86,6 +192,7 @@ impl ClipboardPipeline {
     pub fn new() -> Self {
         Self {
             stages: vec![
+                Box::new(PluginCaptureStage),
                 Box::new(DiscoveryStage),
                 Box::new(TransformationStage),
                 Box::new(SequentialEchoStage),
