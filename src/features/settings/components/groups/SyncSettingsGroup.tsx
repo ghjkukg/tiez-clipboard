@@ -1,4 +1,4 @@
-import { useEffect, useState, type ComponentType, type ReactNode } from "react";
+import { useCallback, useEffect, useState, type ComponentType, type ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { ChevronDown, ChevronRight } from "lucide-react";
 import ConfigShareQr from "../ConfigShareQr";
@@ -9,6 +9,7 @@ import {
 } from "../../utils/configQr";
 import E2eKeyPanel from "./E2eKeyPanel";
 import { save as saveDialog } from "@tauri-apps/plugin-dialog";
+import { listen } from "@tauri-apps/api/event";
 import { withNativeDialog } from "../../../../shared/lib/focus";
 import {
     buildSmsForwarderConfig,
@@ -80,11 +81,35 @@ const SyncSettingsGroup = ({
 }: SyncSettingsGroupProps) => {
     const [syncAutoCopy, setSyncAutoCopy] = useState(false);
     const [smsExportStatus, setSmsExportStatus] = useState("");
-    useEffect(() => {
-        invoke<Record<string, string>>('get_settings')
-            .then((settings) => setSyncAutoCopy(settings['app.sync_auto_copy'] === 'true'))
+    // Default LAN: phone publishes straight to this computer (same Wi-Fi),
+    // no third-party broker. An unset mode keeps a custom server working;
+    // the old public-broker preset moves to LAN (mirrors the backend).
+    const [mqttMode, setMqttMode] = useState<"lan" | "server">("lan");
+    const [lanInfo, setLanInfo] = useState<{ ip: string; port: number; running: boolean; error: string | null } | null>(null);
+    const [modeNotice, setModeNotice] = useState("");
+    const refreshLanInfo = useCallback(() => {
+        invoke<{ ip: string; port: number; running: boolean; error: string | null }>('get_lan_mqtt_info')
+            .then(setLanInfo)
             .catch(console.error);
     }, []);
+    useEffect(() => {
+        invoke<Record<string, string>>('get_settings')
+            .then((settings) => {
+                setSyncAutoCopy(settings['app.sync_auto_copy'] === 'true');
+                const stored = settings['mqtt_mode'];
+                if (stored === 'lan' || stored === 'server') {
+                    setMqttMode(stored);
+                } else {
+                    const server = (settings['mqtt_server'] || '').trim();
+                    setMqttMode(server && server !== 'broker-cn.emqx.io' ? 'server' : 'lan');
+                }
+            })
+            .catch(console.error);
+        refreshLanInfo();
+        const unlisten = listen<string>('mqtt-lan-error', () => refreshLanInfo());
+        return () => { unlisten.then((fn) => fn()); };
+    }, [refreshLanInfo]);
+    useEffect(() => { refreshLanInfo(); }, [mqttMode, mqttEnabled, refreshLanInfo]);
     return (
     <div className={`settings-group ${collapsed ? 'collapsed' : ''}`}>
         <button type="button" className="group-header" aria-expanded={!collapsed} onClick={onToggle}>
@@ -117,17 +142,69 @@ const SyncSettingsGroup = ({
                         {t('view_tutorial')}
                     </button>
                 </div>
+                <div className="setting-item">
+                    <LabelWithHint
+                        label={t('mqtt_mode')}
+                        hint={t('mqtt_mode_hint')}
+                        hintKey="mqtt_mode"
+                    />
+                    <select
+                        className="search-input settings-field"
+                        value={mqttMode}
+                        onChange={(e) => {
+                            const mode = e.target.value as "lan" | "server";
+                            setMqttMode(mode);
+                            saveMqtt('mqtt_mode', mode);
+                            setModeNotice(t('mqtt_mode_switch_reexport'));
+                            setSmsExportStatus("");
+                        }}
+                    >
+                        <option value="lan">{t('mqtt_mode_lan')}</option>
+                        <option value="server">{t('mqtt_mode_server')}</option>
+                    </select>
+                </div>
+                {mqttMode === 'lan' && (
+                    <div className="settings-notice">
+                        <span>
+                            {lanInfo?.error
+                                ? `${t('mqtt_lan_error')} ${lanInfo.error}`
+                                : lanInfo?.ip
+                                    ? `${t('mqtt_lan_address')} ${lanInfo.ip}:${lanInfo.port}。${t('mqtt_lan_firewall_hint')}`
+                                    : t('mqtt_lan_no_ip')}
+                        </span>
+                    </div>
+                )}
+                {modeNotice && (
+                    <div className="settings-notice"><span>{modeNotice}</span></div>
+                )}
                 <div className="settings-notice settings-notice--action">
-                    <span>{t('mqtt_preset_hint')}</span>
+                    <span>{mqttMode === 'lan' ? t('mqtt_preset_hint_lan') : t('mqtt_preset_hint')}</span>
                     <button
                         type="button"
                         className="settings-action-button settings-action-button--small"
                         onClick={() => {
-                            // One-click preset from the tutorial: public EMQX broker
-                            // over TLS, a hard-to-guess topic, sync + auto-copy on.
                             const topic = mqttTopic.trim() && mqttTopic.trim() !== 'tiez/tiez_test'
                                 ? mqttTopic.trim()
                                 : `tiez/${crypto.randomUUID().replace(/-/g, '')}`;
+                            if (mqttMode === 'lan') {
+                                // LAN preset: built-in broker on this computer;
+                                // server fields stay as-is for switching back.
+                                saveMqtt('mqtt_mode', 'lan');
+                                setMqttTopic(topic);
+                                saveMqtt('mqtt_topic', topic);
+                                setMqttNotificationEnabled(true);
+                                saveMqtt('mqtt_notification_enabled', 'true');
+                                setSyncAutoCopy(true);
+                                invoke('save_setting', { key: 'app.sync_auto_copy', value: 'true' }).catch(console.error);
+                                setMqttEnabled(true);
+                                saveMqtt('mqtt_enabled', 'true');
+                                setModeNotice(t('mqtt_mode_switch_reexport'));
+                                refreshLanInfo();
+                                return;
+                            }
+                            // Server preset: public EMQX broker over TLS, a
+                            // hard-to-guess topic, sync + auto-copy on.
+                            saveMqtt('mqtt_mode', 'server');
                             setMqttProtocol('mqtts://');
                             saveMqtt('mqtt_protocol', 'mqtts://');
                             invoke('save_setting', { key: 'mqtt_ssl', value: 'true' }).catch(console.error);
@@ -158,7 +235,12 @@ const SyncSettingsGroup = ({
                         type="button"
                         className="settings-action-button settings-action-button--small"
                         onClick={async () => {
-                            if (!mqttServer.trim() || !mqttTopic.trim()) {
+                            if (mqttMode === 'lan') {
+                                if (!lanInfo?.ip || !mqttTopic.trim()) {
+                                    setSmsExportStatus(t('smsforwarder_export_need_topic'));
+                                    return;
+                                }
+                            } else if (!mqttServer.trim() || !mqttTopic.trim()) {
                                 setSmsExportStatus(t('smsforwarder_export_need_topic'));
                                 return;
                             }
@@ -173,14 +255,25 @@ const SyncSettingsGroup = ({
                                 if (!target) return;
                                 await invoke("export_text_file", {
                                     targetPath: target,
-                                    content: buildSmsForwarderConfig({
-                                        server: mqttServer,
-                                        port: mqttPort,
-                                        topic: mqttTopic,
-                                        username: mqttUser,
-                                        password: mqttPass,
-                                        ssl: mqttProtocol === 'mqtts://',
-                                    }),
+                                    content: buildSmsForwarderConfig(
+                                        mqttMode === 'lan'
+                                            ? {
+                                                server: lanInfo?.ip ?? '',
+                                                port: String(lanInfo?.port ?? 1883),
+                                                topic: mqttTopic,
+                                                username: '',
+                                                password: '',
+                                                ssl: false,
+                                            }
+                                            : {
+                                                server: mqttServer,
+                                                port: mqttPort,
+                                                topic: mqttTopic,
+                                                username: mqttUser,
+                                                password: mqttPass,
+                                                ssl: mqttProtocol === 'mqtts://',
+                                            },
+                                    ),
                                 });
                                 setSmsExportStatus(t('smsforwarder_export_done'));
                             } catch (error) {
@@ -256,6 +349,7 @@ const SyncSettingsGroup = ({
                         </div>
 
                         <h4 className="settings-section-title">{t('settings_section_connection')}</h4>
+                        {mqttMode === 'server' && (<>
                         <div className="setting-item">
                             <LabelWithHint
                                 label={t('mqtt_protocol')}
@@ -340,6 +434,7 @@ const SyncSettingsGroup = ({
                                 placeholder={t('optional_placeholder')}
                             />
                         </div>
+                        </>)}
                         <div className="setting-item">
                             <div className="item-label-group"><span className="item-label">{t('mqtt_topic')}</span></div>
                             <input
@@ -354,16 +449,29 @@ const SyncSettingsGroup = ({
                             QR code, which carries the key while one is set. */}
                         {e2eKey && <E2eKeyPanel t={t} e2eKey={e2eKey} saveE2eKey={saveE2eKey} hintPrefix="mqtt" />}
                         {(() => {
-                            const mqttQr = buildMqttConfigQrPayload({
-                                server: mqttServer,
-                                port: mqttPort,
-                                protocol: mqttProtocol,
-                                wsPath: mqttWsPath,
-                                username: mqttUser,
-                                password: mqttPass,
-                                topic: mqttTopic,
-                                e2eKey,
-                            });
+                            const mqttQr = buildMqttConfigQrPayload(
+                                mqttMode === 'lan'
+                                    ? {
+                                        server: lanInfo?.ip ?? '',
+                                        port: String(lanInfo?.port ?? 1883),
+                                        protocol: 'mqtt://',
+                                        wsPath: mqttWsPath,
+                                        username: '',
+                                        password: '',
+                                        topic: mqttTopic,
+                                        e2eKey,
+                                    }
+                                    : {
+                                        server: mqttServer,
+                                        port: mqttPort,
+                                        protocol: mqttProtocol,
+                                        wsPath: mqttWsPath,
+                                        username: mqttUser,
+                                        password: mqttPass,
+                                        topic: mqttTopic,
+                                        e2eKey,
+                                    },
+                            );
                             const mqttQrReady = isMqttConfigQrReady(mqttQr);
                             return (
                                 <ConfigShareQr

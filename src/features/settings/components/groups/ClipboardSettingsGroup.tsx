@@ -134,6 +134,12 @@ const ClipboardSettingsGroup = (props: ClipboardSettingsGroupProps) => {
         }
     }, [props.appSettings]);
     const [mainHotkeyHintOpen, setMainHotkeyHintOpen] = useState(false);
+    const [respectConcealed, setRespectConcealed] = useState(
+        props.appSettings['app.respect_concealed'] !== 'false'
+    );
+    useEffect(() => {
+        setRespectConcealed(props.appSettings['app.respect_concealed'] !== 'false');
+    }, [props.appSettings]);
 
     useEffect(() => {
         setPersistentLimitDraft(props.persistentLimit.toString());
@@ -867,6 +873,30 @@ const ClipboardSettingsGroup = (props: ClipboardSettingsGroupProps) => {
                                     const val = e.target.checked;
                                     props.setPrivacyProtection(val);
                                     invoke('set_privacy_protection', { enabled: val }).catch(console.error);
+                                }}
+                            />
+                            <div className="toggle"><div className="left" /><div className="right" /></div>
+                        </label>
+                    </div>
+
+                    <div className="setting-item">
+                        <props.LabelWithHint
+                            label={props.t('respect_concealed')}
+                            hint={props.t('respect_concealed_hint')}
+                            hintKey="respect_concealed"
+                        />
+                        <label className="switch">
+                            <input
+                                className="cb"
+                                type="checkbox"
+                                checked={respectConcealed}
+                                onChange={(e) => {
+                                    const val = e.target.checked;
+                                    setRespectConcealed(val);
+                                    invoke('save_setting', {
+                                        key: 'app.respect_concealed',
+                                        value: String(val)
+                                    }).catch(console.error);
                                 }}
                             />
                             <div className="toggle"><div className="left" /><div className="right" /></div>
