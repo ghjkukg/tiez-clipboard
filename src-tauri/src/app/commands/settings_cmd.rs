@@ -246,6 +246,11 @@ pub fn save_setting(
                 .sync_auto_copy
                 .store(value == "true", Ordering::Relaxed);
         }
+        "app.respect_concealed" => {
+            settings_state
+                .respect_concealed
+                .store(value != "false", Ordering::Relaxed);
+        }
         _ => {}
     }
 
@@ -592,6 +597,11 @@ pub fn play_preview_sound(app_handle: tauri::AppHandle, kind: Option<String>) {
 #[tauri::command]
 pub fn get_mqtt_status() -> bool {
     crate::services::mqtt_sub::get_mqtt_status()
+}
+
+#[tauri::command]
+pub fn get_lan_mqtt_info() -> crate::services::mqtt_sub::LanMqttInfo {
+    crate::services::mqtt_sub::lan_mqtt_info()
 }
 
 #[tauri::command]
