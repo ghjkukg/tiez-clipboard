@@ -160,3 +160,54 @@ describe("pluginEngine", () => {
     expect(listenMock).toHaveBeenCalled();
   });
 });
+
+describe("plugin API v2 (tray / capture / settings section)", () => {
+  beforeEach(() => { invokeMock.mockReset(); listenMock.mockClear(); });
+
+  it("registers tray items and settings sections, dedupes, syncs backend", async () => {
+    setupPlugins({
+      "a.js": `
+        TieZ.registerTrayItem({ id: "x", label: "托盘项", run: () => {} });
+        TieZ.registerTrayItem({ id: "x", label: "重复", run: () => {} });
+        TieZ.registerSettingsSection({ id: "s", label: "我的设置", render: (c) => { c.textContent = "hi"; } });
+        TieZ.registerSettingsSection({ id: "s", label: "重复", render: () => {} });
+        TieZ.registerTrayItem({ id: "bad", label: "", run: () => {} });
+      `,
+    }, ["a.js"]);
+    await loadPlugins();
+    const state = getPluginState();
+    expect(state.trayItems).toHaveLength(1);
+    expect(state.trayItems[0].label).toBe("托盘项");
+    expect(state.settingsSections).toHaveLength(1);
+    const traySync = invokeMock.mock.calls.find((c: any[]) => c[0] === "set_plugin_tray_items");
+    expect(traySync?.[1].items).toEqual([{ id: "a.js:x", label: "托盘项" }]);
+  });
+
+  it("reload with plugin disabled clears tray/sections and capture gate", async () => {
+    setupPlugins({
+      "a.js": "TieZ.registerTrayItem({id:'x',label:'L',run:()=>{}}); TieZ.onCapture(() => 'drop');",
+    }, []);
+    await loadPlugins();
+    expect(getPluginState().trayItems).toHaveLength(0);
+    const gate = invokeMock.mock.calls.filter((c: any[]) => c[0] === "set_plugin_capture_active").pop();
+    expect(gate?.[1].active).toBe(false);
+  });
+
+  it("onCapture: drop, modify, error isolation, timeout skip", async () => {
+    const { runCaptureHooks } = await import("./pluginEngine");
+    setupPlugins({
+      "a.js": `
+        TieZ.onCapture((e) => { if (e.concealed) return 'drop'; });
+        TieZ.onCapture(() => { throw new Error('boom'); });
+        TieZ.onCapture((e) => e.text + '!');
+        TieZ.onCapture(() => new Promise((r) => setTimeout(() => r('late'), 500)));
+      `,
+    }, ["a.js"]);
+    await loadPlugins();
+    const ev = { text: "hi", concealed: false, sourceApp: "x", contentType: "text" };
+    const started = Date.now();
+    expect(await runCaptureHooks(ev, 100)).toEqual({ text: "hi!", drop: false });
+    expect(Date.now() - started).toBeLessThan(400);
+    expect((await runCaptureHooks({ ...ev, concealed: true }, 100)).drop).toBe(true);
+  });
+});

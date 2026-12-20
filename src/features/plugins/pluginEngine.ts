@@ -93,6 +93,38 @@ export interface PluginAction {
   run: (item: ClipboardEntry, api: PluginActionApi) => void | Promise<void>;
 }
 
+export interface PluginTrayItem {
+  key: string;
+  pluginName: string;
+  id: string;
+  label: string;
+  run: (api: PluginActionApi) => void | Promise<void>;
+}
+
+export interface PluginSettingsSection {
+  key: string;
+  pluginName: string;
+  id: string;
+  label: string;
+  render: (container: HTMLElement, api: PluginActionApi) => void | Promise<void>;
+}
+
+export interface PluginCaptureEvent {
+  text: string;
+  concealed: boolean;
+  sourceApp: string;
+  contentType: string;
+}
+
+/** Return undefined/true to keep, false/'drop' to drop, a string or
+ *  { text } to record modified text instead. */
+export type PluginCaptureResult =
+  | void | undefined | boolean | string
+  | { action?: string; text?: string };
+export type PluginCaptureHook = (
+  event: PluginCaptureEvent, api: PluginActionApi
+) => PluginCaptureResult | Promise<PluginCaptureResult>;
+
 export interface PluginState {
   plugins: PluginInfo[];
   enabled: string[];
@@ -101,15 +133,18 @@ export interface PluginState {
   actions: PluginAction[];
   panels: PluginPanel[];
   settingDefs: PluginSettingDef[];
+  trayItems: PluginTrayItem[];
+  settingsSections: PluginSettingsSection[];
   loaded: boolean;
 }
 
 const ENABLED_SETTING_KEY = "app.plugins_enabled";
 export const TEXT_CONTENT_TYPES = new Set(["text", "code", "url", "link", "rich_text"]);
 
-let state: PluginState = { plugins: [], enabled: [], errors: {}, actions: [], panels: [], settingDefs: [], loaded: false };
+let state: PluginState = { plugins: [], enabled: [], errors: {}, actions: [], panels: [], settingDefs: [], trayItems: [], settingsSections: [], loaded: false };
 let pasteHooks: Array<{ plugin: string; fn: PluginTransform }> = [];
 let copyHooks: Array<{ plugin: string; fn: PluginTransform }> = [];
+let captureHooks: Array<{ plugin: string; fn: PluginCaptureHook }> = [];
 let selectHooks: Array<{ plugin: string; fn: (item: ClipboardEntry | null, api: PluginActionApi) => void | Promise<void> }> = [];
 const listeners = new Set<() => void>();
 let toastHandler: ((message: string) => void) | null = null;
@@ -191,6 +226,62 @@ const actionApi: PluginActionApi = {
 
 export const getPluginActionApi = () => actionApi;
 
+let bridgeListenersReady = false;
+let captureHeartbeat: ReturnType<typeof setInterval> | null = null;
+
+/** Run onCapture hooks in order with a hard deadline. Exported for tests.
+ *  A hook that throws or overruns is skipped; drop wins immediately. */
+export const runCaptureHooks = async (
+  event: PluginCaptureEvent,
+  budgetMs = 250
+): Promise<{ text: string; drop: boolean }> => {
+  let text = event.text;
+  const deadline = Date.now() + budgetMs;
+  for (const hook of captureHooks) {
+    if (Date.now() > deadline) break;
+    try {
+      const result = await Promise.race([
+        Promise.resolve(hook.fn({ ...event, text }, actionApi)),
+        new Promise<undefined>((resolve) =>
+          setTimeout(() => resolve(undefined), Math.max(0, deadline - Date.now()))),
+      ]);
+      if (result === false || result === "drop" ||
+          (result && typeof result === "object" && result.action === "drop")) {
+        return { text, drop: true };
+      }
+      if (typeof result === "string") text = result;
+      else if (result && typeof result === "object" && typeof result.text === "string") text = result.text;
+    } catch (err) {
+      console.error(`[plugin:${hook.plugin}] onCapture failed`, err);
+    }
+  }
+  return { text, drop: false };
+};
+const ensureBridgeListeners = () => {
+  if (bridgeListenersReady) return;
+  bridgeListenersReady = true;
+  void listen<string>("plugin-tray-click", (event) => {
+    const item = state.trayItems.find((i) => i.key === event.payload);
+    if (!item) return;
+    try {
+      void Promise.resolve(item.run(actionApi)).catch((err) =>
+        console.error(`[plugin:${item.pluginName}] tray item failed`, err));
+    } catch (err) {
+      console.error(`[plugin:${item.pluginName}] tray item failed`, err);
+    }
+  }).catch(() => {});
+  void listen<{ id: number; text: string; concealed: boolean; sourceApp: string; contentType: string }>(
+    "plugin-capture-request",
+    async (event) => {
+      const { id } = event.payload;
+      const { text, drop } = await runCaptureHooks(event.payload, 250);
+      await invoke("plugin_capture_respond", {
+        id, action: drop ? "drop" : "keep", text: drop ? null : text,
+      }).catch(() => {});
+    }
+  ).catch(() => {});
+};
+
 /** Per-plugin persisted storage, isolated by file name, in app settings. */
 const makeStorage = (fileName: string): PluginStorage => {
   const settingKey = `app.plugin_data.${fileName}`;
@@ -235,10 +326,13 @@ export const loadPlugins = async (): Promise<PluginState> => {
   pasteHooks = [];
   copyHooks = [];
   selectHooks = [];
+  captureHooks = [];
   const errors: Record<string, string> = {};
   const actions: PluginAction[] = [];
   const panels: PluginPanel[] = [];
   const settingDefs: PluginSettingDef[] = [];
+  const trayItems: PluginTrayItem[] = [];
+  const settingsSections: PluginSettingsSection[] = [];
   let plugins: PluginInfo[] = [];
   let enabled: string[] = [];
   try {
@@ -247,7 +341,7 @@ export const loadPlugins = async (): Promise<PluginState> => {
     const settings = await invoke<Record<string, string>>("get_settings");
     enabled = parseEnabled(settings[ENABLED_SETTING_KEY]);
   } catch (err) {
-    state = { plugins, enabled, errors: { "": String(err) }, actions, panels, settingDefs, loaded: true };
+    state = { plugins, enabled, errors: { "": String(err) }, actions, panels, settingDefs, trayItems, settingsSections, loaded: true };
     notify();
     return state;
   }
@@ -272,6 +366,21 @@ export const loadPlugins = async (): Promise<PluginState> => {
             label: String(action.label),
             run: action.run,
           });
+        },
+        registerTrayItem: (item: { id: string; label: string; run: PluginTrayItem["run"] }) => {
+          if (!item || typeof item.run !== "function" || !item.label) return;
+          const key = `${plugin.fileName}:${item.id || item.label}`;
+          if (trayItems.some((i) => i.key === key)) return;
+          trayItems.push({ key, pluginName: plugin.name, id: String(item.id || item.label), label: String(item.label), run: item.run });
+        },
+        registerSettingsSection: (section: { id: string; label: string; render: PluginSettingsSection["render"] }) => {
+          if (!section || typeof section.render !== "function" || !section.label) return;
+          const key = `${plugin.fileName}:${section.id || section.label}`;
+          if (settingsSections.some((i) => i.key === key)) return;
+          settingsSections.push({ key, pluginName: plugin.name, id: String(section.id || section.label), label: String(section.label), render: section.render });
+        },
+        onCapture: (fn: PluginCaptureHook) => {
+          if (typeof fn === "function") captureHooks.push({ plugin: plugin.name, fn });
         },
         toast: actionApi.toast,
         registerPanel: (panel: { id: string; title: string; render: PluginPanel["render"] }) => {
@@ -322,7 +431,21 @@ export const loadPlugins = async (): Promise<PluginState> => {
     }
   }
 
-  state = { plugins, enabled, errors, actions, panels, settingDefs, loaded: true };
+  state = { plugins, enabled, errors, actions, panels, settingDefs, trayItems, settingsSections, loaded: true };
+  ensureBridgeListeners();
+  // Sync backend doors; failures (older backend) must not break loading.
+  void invoke("set_plugin_tray_items", {
+    items: trayItems.map((i) => ({ id: i.key, label: i.label })),
+  }).catch(() => {});
+  void invoke("set_plugin_capture_active", { active: captureHooks.length > 0 }).catch(() => {});
+  if (captureHeartbeat) { clearInterval(captureHeartbeat); captureHeartbeat = null; }
+  if (captureHooks.length > 0) {
+    // Backend treats the gate as dead without a ping for 15s, so a hidden/
+    // released window never makes capture wait on a frontend that is gone.
+    captureHeartbeat = setInterval(() => {
+      void invoke("set_plugin_capture_active", { active: true }).catch(() => {});
+    }, 5000);
+  }
   notify();
   return state;
 };
@@ -399,5 +522,19 @@ export const renderPluginPanel = async (
   } catch (err) {
     console.error(`[plugin:${panel.pluginName}] panel ${panel.id} failed`, err);
     container.textContent = `${panel.title}: ${err instanceof Error ? err.message : String(err)}`;
+  }
+};
+
+/** Render a plugin settings section into a container; errors show in place. */
+export const renderPluginSettingsSection = async (
+  section: PluginSettingsSection,
+  container: HTMLElement
+) => {
+  container.innerHTML = "";
+  try {
+    await section.render(container, actionApi);
+  } catch (err) {
+    console.error(`[plugin:${section.pluginName}] settings section ${section.id} failed`, err);
+    container.textContent = `${section.label}: ${err instanceof Error ? err.message : String(err)}`;
   }
 };
