@@ -426,12 +426,22 @@ pub fn start_clipboard_monitor(app_handle: AppHandle) {
 
         // Passwords copied from password managers are marked private; never record them.
         // Checked after the settle delay so markers written alongside the text are visible.
+        // `app.respect_concealed` (default on): when off, record even
+        // content the source app marked private (Muse, password managers).
+        let respect_concealed = app
+            .try_state::<SettingsState>()
+            .map(|s| s.respect_concealed.load(std::sync::atomic::Ordering::Relaxed))
+            .unwrap_or(true);
         #[cfg(target_os = "macos")]
-        if crate::infrastructure::macos_api::clipboard::is_clipboard_marked_private() {
+        if respect_concealed
+            && crate::infrastructure::macos_api::clipboard::is_clipboard_marked_private()
+        {
             return;
         }
         #[cfg(target_os = "windows")]
-        if crate::infrastructure::windows_api::win_clipboard::is_clipboard_marked_private() {
+        if respect_concealed
+            && crate::infrastructure::windows_api::win_clipboard::is_clipboard_marked_private()
+        {
             return;
         }
 
