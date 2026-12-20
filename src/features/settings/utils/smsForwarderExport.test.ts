@@ -37,6 +37,29 @@ describe("buildSmsForwarderConfig", () => {
         expect(rule.senderList[0].id).toBe(sender.id);
     });
 
+    it("builds a LAN config pointing at the computer IP without ssl", () => {
+        const parsed = JSON.parse(
+            buildSmsForwarderConfig({
+                server: "192.168.1.20",
+                port: "1883",
+                topic: "tiez/lan123",
+                username: "",
+                password: "",
+                ssl: false,
+            }),
+        );
+        const setting = JSON.parse(parsed.sender_list[0].jsonSetting);
+        expect(setting).toMatchObject({
+            address: "192.168.1.20",
+            port: 1883,
+            uriType: "tcp",
+            username: "",
+            password: "",
+            inMessageTopic: "tiez/lan123",
+            outMessageTopic: "tiez/lan123",
+        });
+    });
+
     it("uses tcp when ssl is off", () => {
         const parsed = JSON.parse(
             buildSmsForwarderConfig({
