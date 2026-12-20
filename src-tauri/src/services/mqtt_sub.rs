@@ -23,6 +23,7 @@ struct MqttConfig {
     ws_path: String,
     #[allow(dead_code)]
     tls_insecure: bool,
+    lan_mode: bool,
 }
 
 // Global MQTT client state
@@ -124,6 +125,400 @@ pub fn get_mqtt_running() -> bool {
     MQTT_RUNNING.load(Ordering::Relaxed)
 }
 
+// ===================== LAN mode: built-in minimal MQTT broker =====================
+// LAN mode avoids third-party brokers: the phone publishes straight to this
+// computer (same Wi-Fi) and TieZ subscribes to its own broker over loopback,
+// reusing the whole existing receive path (auto-copy, notifications).
+// Hand-rolled MQTT 3.1.1 subset (CONNECT/SUBSCRIBE/PUBLISH/PING, QoS 0/1,
+// retained, +/# wildcards) instead of a rumqttd dependency: no new crate to
+// break the Windows build, and bind errors surface cleanly. Anyone on the LAN
+// who knows the (random) topic can publish, same trust model as a public
+// broker topic; the listener only runs while LAN sync is enabled.
+pub const LAN_MQTT_PORT: u16 = 1883;
+
+#[derive(Clone, serde::Serialize)]
+pub struct LanMqttInfo {
+    pub ip: String,
+    pub port: u16,
+    pub running: bool,
+    pub error: Option<String>,
+}
+
+fn lan_broker_task() -> &'static Mutex<Option<tokio::task::JoinHandle<()>>> {
+    static TASK: OnceLock<Mutex<Option<tokio::task::JoinHandle<()>>>> = OnceLock::new();
+    TASK.get_or_init(|| Mutex::new(None))
+}
+
+fn lan_broker_shutdown() -> &'static Mutex<Option<std::sync::Arc<tokio::sync::Notify>>> {
+    static SIGNAL: OnceLock<Mutex<Option<std::sync::Arc<tokio::sync::Notify>>>> = OnceLock::new();
+    SIGNAL.get_or_init(|| Mutex::new(None))
+}
+
+fn lan_broker_error() -> &'static Mutex<Option<String>> {
+    static ERROR: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+    ERROR.get_or_init(|| Mutex::new(None))
+}
+
+pub fn lan_mqtt_info() -> LanMqttInfo {
+    let running = lan_broker_task()
+        .lock()
+        .map(|task| task.as_ref().map(|h| !h.is_finished()).unwrap_or(false))
+        .unwrap_or(false);
+    LanMqttInfo {
+        ip: crate::infrastructure::net_interfaces::local_ip()
+            .map(|ip| ip.to_string())
+            .unwrap_or_default(),
+        port: LAN_MQTT_PORT,
+        running,
+        error: lan_broker_error().lock().ok().and_then(|e| e.clone()),
+    }
+}
+
+async fn ensure_lan_broker(app: &AppHandle) -> Result<(), String> {
+    {
+        let task = lan_broker_task().lock().unwrap_or_else(|p| p.into_inner());
+        if task.as_ref().map(|h| !h.is_finished()).unwrap_or(false) {
+            return Ok(());
+        }
+    }
+    let listener = tokio::net::TcpListener::bind(("0.0.0.0", LAN_MQTT_PORT))
+        .await
+        .map_err(|e| {
+            let message = format!("局域网同步端口 {} 启动失败：{}（端口可能被占用）", LAN_MQTT_PORT, e);
+            if let Ok(mut error) = lan_broker_error().lock() {
+                *error = Some(message.clone());
+            }
+            let _ = app.emit("mqtt-lan-error", message.clone());
+            message
+        })?;
+    if let Ok(mut error) = lan_broker_error().lock() {
+        *error = None;
+    }
+    let shutdown = std::sync::Arc::new(tokio::sync::Notify::new());
+    if let Ok(mut signal) = lan_broker_shutdown().lock() {
+        *signal = Some(shutdown.clone());
+    }
+    let handle = tokio::spawn(run_lan_broker(listener, shutdown));
+    if let Ok(mut task) = lan_broker_task().lock() {
+        *task = Some(handle);
+    }
+    info!(">>> [MQTT] LAN broker listening on 0.0.0.0:{}", LAN_MQTT_PORT);
+    Ok(())
+}
+
+fn stop_lan_broker() {
+    if let Ok(mut signal) = lan_broker_shutdown().lock() {
+        if let Some(signal) = signal.take() {
+            signal.notify_waiters();
+        }
+    }
+    if let Ok(mut task) = lan_broker_task().lock() {
+        if let Some(handle) = task.take() {
+            handle.abort();
+        }
+    }
+}
+
+struct LanClient {
+    subscriptions: Vec<(String, u8)>,
+    tx: tokio::sync::mpsc::Sender<Vec<u8>>,
+    next_packet_id: std::sync::Arc<AtomicU32>,
+}
+
+type LanClients = std::sync::Arc<Mutex<std::collections::HashMap<u64, LanClient>>>;
+type LanRetained = std::sync::Arc<Mutex<std::collections::HashMap<String, (Vec<u8>, u8)>>>;
+
+fn topic_matches(filter: &str, topic: &str) -> bool {
+    let mut filter_parts = filter.split('/');
+    let mut topic_parts = topic.split('/');
+    loop {
+        match (filter_parts.next(), topic_parts.next()) {
+            (Some("#"), _) => return true,
+            (Some("+"), Some(_)) => continue,
+            (Some(f), Some(t)) if f == t => continue,
+            (None, None) => return true,
+            _ => return false,
+        }
+    }
+}
+
+fn encode_remaining_length(mut length: usize, out: &mut Vec<u8>) {
+    loop {
+        let mut byte = (length % 128) as u8;
+        length /= 128;
+        if length > 0 {
+            byte |= 0x80;
+        }
+        out.push(byte);
+        if length == 0 {
+            break;
+        }
+    }
+}
+
+fn encode_publish(topic: &str, payload: &[u8], qos: u8, retain: bool, packet_id: u16) -> Vec<u8> {
+    let mut body = Vec::with_capacity(topic.len() + payload.len() + 4);
+    body.extend_from_slice(&(topic.len() as u16).to_be_bytes());
+    body.extend_from_slice(topic.as_bytes());
+    if qos > 0 {
+        body.extend_from_slice(&packet_id.to_be_bytes());
+    }
+    body.extend_from_slice(payload);
+    let mut packet = vec![0x30 | (qos << 1) | u8::from(retain)];
+    encode_remaining_length(body.len(), &mut packet);
+    packet.extend_from_slice(&body);
+    packet
+}
+
+async fn read_mqtt_packet(
+    reader: &mut tokio::net::tcp::OwnedReadHalf,
+) -> std::io::Result<Option<(u8, Vec<u8>)>> {
+    use tokio::io::AsyncReadExt;
+    let header = match reader.read_u8().await {
+        Ok(byte) => byte,
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let mut length = 0usize;
+    let mut multiplier = 1usize;
+    loop {
+        let byte = reader.read_u8().await?;
+        length += (byte as usize & 0x7f) * multiplier;
+        if byte & 0x80 == 0 {
+            break;
+        }
+        multiplier *= 128;
+        if multiplier > 128 * 128 * 128 {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "bad remaining length"));
+        }
+    }
+    if length > MAX_MQTT_PACKET {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "packet too large"));
+    }
+    let mut body = vec![0u8; length];
+    reader.read_exact(&mut body).await?;
+    Ok(Some((header, body)))
+}
+
+fn read_u16(body: &[u8], offset: usize) -> Option<u16> {
+    body.get(offset..offset + 2)
+        .map(|bytes| u16::from_be_bytes([bytes[0], bytes[1]]))
+}
+
+fn read_string(body: &[u8], offset: usize) -> Option<(String, usize)> {
+    let len = read_u16(body, offset)? as usize;
+    let start = offset + 2;
+    let bytes = body.get(start..start + len)?;
+    Some((String::from_utf8_lossy(bytes).into_owned(), start + len))
+}
+
+async fn run_lan_broker(
+    listener: tokio::net::TcpListener,
+    shutdown: std::sync::Arc<tokio::sync::Notify>,
+) {
+    let clients: LanClients = std::sync::Arc::new(Mutex::new(std::collections::HashMap::new()));
+    let retained: LanRetained = std::sync::Arc::new(Mutex::new(std::collections::HashMap::new()));
+    let next_id = std::sync::Arc::new(AtomicU64::new(1));
+    loop {
+        tokio::select! {
+            _ = shutdown.notified() => break,
+            accepted = listener.accept() => {
+                let Ok((stream, _addr)) = accepted else { continue };
+                let id = next_id.fetch_add(1, Ordering::Relaxed);
+                tokio::spawn(handle_lan_client(
+                    stream, id, clients.clone(), retained.clone(), shutdown.clone(),
+                ));
+            }
+        }
+    }
+}
+
+async fn handle_lan_client(
+    stream: tokio::net::TcpStream,
+    id: u64,
+    clients: LanClients,
+    retained: LanRetained,
+    shutdown: std::sync::Arc<tokio::sync::Notify>,
+) {
+    use tokio::io::AsyncWriteExt;
+    let (mut reader, mut writer) = stream.into_split();
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
+    let next_packet_id = std::sync::Arc::new(AtomicU32::new(1));
+    if let Ok(mut map) = clients.lock() {
+        map.insert(id, LanClient { subscriptions: Vec::new(), tx: tx.clone(), next_packet_id });
+    }
+    let writer_task = tokio::spawn(async move {
+        while let Some(packet) = rx.recv().await {
+            if writer.write_all(&packet).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    let mut connected = false;
+    'read: loop {
+        let packet = tokio::select! {
+            _ = shutdown.notified() => break,
+            result = read_mqtt_packet(&mut reader) => match result {
+                Ok(Some(packet)) => packet,
+                _ => break,
+            },
+        };
+        let (header, body) = packet;
+        match header >> 4 {
+            1 => {
+                // CONNECT: protocol name, level (4 = MQTT 3.1.1), flags, keepalive.
+                let level = read_string(&body, 0).and_then(|(_, next)| body.get(next).copied());
+                if level != Some(4) {
+                    let _ = tx.send(vec![0x20, 0x02, 0x00, 0x01]).await;
+                    break;
+                }
+                connected = true;
+                if tx.send(vec![0x20, 0x02, 0x00, 0x00]).await.is_err() {
+                    break;
+                }
+            }
+            8 if connected => {
+                // SUBSCRIBE
+                let Some(packet_id) = read_u16(&body, 0) else { break };
+                let mut offset = 2;
+                let mut granted = Vec::new();
+                let mut new_subs: Vec<(String, u8)> = Vec::new();
+                while offset < body.len() {
+                    let Some((filter, next)) = read_string(&body, offset) else { break 'read };
+                    let Some(&qos) = body.get(next) else { break 'read };
+                    let qos = (qos & 0x03).min(1);
+                    granted.push(qos);
+                    new_subs.push((filter, qos));
+                    offset = next + 1;
+                }
+                if let Ok(mut map) = clients.lock() {
+                    if let Some(client) = map.get_mut(&id) {
+                        client.subscriptions.extend(new_subs.iter().cloned());
+                    }
+                }
+                let mut suback = vec![0x90];
+                encode_remaining_length(2 + granted.len(), &mut suback);
+                suback.extend_from_slice(&packet_id.to_be_bytes());
+                suback.extend_from_slice(&granted);
+                if tx.send(suback).await.is_err() {
+                    break;
+                }
+                // Deliver retained messages matching the new subscriptions.
+                let deliveries: Vec<Vec<u8>> = {
+                    let retained_map = retained.lock().unwrap_or_else(|p| p.into_inner());
+                    let mut out = Vec::new();
+                    for (filter, sub_qos) in &new_subs {
+                        for (topic, (payload, pub_qos)) in retained_map.iter() {
+                            if topic_matches(filter, topic) {
+                                out.push(encode_publish(topic, payload, (*pub_qos).min(*sub_qos), true, 1));
+                            }
+                        }
+                    }
+                    out
+                };
+                for packet in deliveries {
+                    if tx.send(packet).await.is_err() {
+                        break 'read;
+                    }
+                }
+            }
+            10 if connected => {
+                // UNSUBSCRIBE
+                let Some(packet_id) = read_u16(&body, 0) else { break };
+                let mut offset = 2;
+                let mut filters = Vec::new();
+                while offset < body.len() {
+                    let Some((filter, next)) = read_string(&body, offset) else { break 'read };
+                    filters.push(filter);
+                    offset = next;
+                }
+                if let Ok(mut map) = clients.lock() {
+                    if let Some(client) = map.get_mut(&id) {
+                        client.subscriptions.retain(|(f, _)| !filters.contains(f));
+                    }
+                }
+                let mut unsuback = vec![0xb0, 0x02];
+                unsuback.extend_from_slice(&packet_id.to_be_bytes());
+                if tx.send(unsuback).await.is_err() {
+                    break;
+                }
+            }
+            3 if connected => {
+                // PUBLISH
+                let qos = (header >> 1) & 0x03;
+                let retain = header & 0x01 != 0;
+                let Some((topic, mut offset)) = read_string(&body, 0) else { break };
+                let packet_id = if qos > 0 {
+                    let Some(pid) = read_u16(&body, offset) else { break };
+                    offset += 2;
+                    pid
+                } else {
+                    0
+                };
+                let payload = body[offset..].to_vec();
+                if qos == 1 {
+                    let mut puback = vec![0x40, 0x02];
+                    puback.extend_from_slice(&packet_id.to_be_bytes());
+                    let _ = tx.send(puback).await;
+                } else if qos == 2 {
+                    let mut pubrec = vec![0x50, 0x02];
+                    pubrec.extend_from_slice(&packet_id.to_be_bytes());
+                    let _ = tx.send(pubrec).await;
+                }
+                if retain {
+                    if let Ok(mut map) = retained.lock() {
+                        if payload.is_empty() {
+                            map.remove(&topic);
+                        } else {
+                            map.insert(topic.clone(), (payload.clone(), qos.min(1)));
+                        }
+                    }
+                }
+                let targets: Vec<(tokio::sync::mpsc::Sender<Vec<u8>>, Vec<u8>)> = {
+                    let map = clients.lock().unwrap_or_else(|p| p.into_inner());
+                    let mut out = Vec::new();
+                    for client in map.values() {
+                        if let Some((_, sub_qos)) = client
+                            .subscriptions
+                            .iter()
+                            .find(|(filter, _)| topic_matches(filter, &topic))
+                        {
+                            let forward_qos = qos.min(*sub_qos);
+                            let pid = if forward_qos > 0 {
+                                (client.next_packet_id.fetch_add(1, Ordering::Relaxed) % 65535 + 1) as u16
+                            } else {
+                                0
+                            };
+                            out.push((
+                                client.tx.clone(),
+                                encode_publish(&topic, &payload, forward_qos, false, pid),
+                            ));
+                        }
+                    }
+                    out
+                };
+                for (target, packet) in targets {
+                    let _ = target.try_send(packet);
+                }
+            }
+            12 => {
+                // PINGREQ
+                if tx.send(vec![0xd0, 0x00]).await.is_err() {
+                    break;
+                }
+            }
+            14 => break, // DISCONNECT
+            4 | 5 | 6 | 7 => {} // PUBACK/PUBREC/PUBREL/PUBCOMP: nothing to track at QoS<=1
+            _ => break,
+        }
+    }
+    if let Ok(mut map) = clients.lock() {
+        map.remove(&id);
+    }
+    writer_task.abort();
+}
+
 // Force restart MQTT client by setting running flag to false
 pub fn restart_mqtt_client(app: AppHandle) {
     info!(">>> [MQTT] Restart requested.");
@@ -157,17 +552,31 @@ fn get_mqtt_config(app: &AppHandle) -> Option<MqttConfig> {
         return None;
     }
 
-    let host = db_state
+    let stored_host = db_state
         .settings_repo
         .get("mqtt_server")
         .ok()
         .flatten()
         .filter(|s| !s.is_empty());
 
-    if host.is_none() || host.as_ref().unwrap().is_empty() {
-        return None;
-    }
-    let host = host.unwrap();
+    // Default is LAN mode (phone talks straight to this computer, no
+    // third-party broker). An unset mode keeps a previously configured
+    // custom server working; the old public-broker one-click preset moves
+    // to LAN, which is the safer default the preset now sets explicitly.
+    let lan_mode = match db_state.settings_repo.get("mqtt_mode").ok().flatten().as_deref() {
+        Some("server") => false,
+        Some("lan") => true,
+        _ => stored_host
+            .as_deref()
+            .map(|host| host.trim() == "broker-cn.emqx.io")
+            .unwrap_or(true),
+    };
+
+    let host = if lan_mode {
+        "127.0.0.1".to_string()
+    } else {
+        stored_host?
+    };
 
     let port_str = db_state.settings_repo.get("mqtt_port").ok().flatten();
     let port = port_str.and_then(|p| p.parse::<u16>().ok()).unwrap_or(443);
@@ -272,6 +681,24 @@ fn get_mqtt_config(app: &AppHandle) -> Option<MqttConfig> {
         .map(|s| s == "true")
         .unwrap_or(false);
 
+    if lan_mode {
+        // TieZ subscribes to its own built-in broker over loopback; the
+        // phone uses this computer's LAN address (see lan_mqtt_info).
+        return Some(MqttConfig {
+            host,
+            port: LAN_MQTT_PORT,
+            username: None,
+            password: None,
+            topic,
+            client_id,
+            protocol: "mqtt://".to_string(),
+            ssl: false,
+            ws_path,
+            tls_insecure: false,
+            lan_mode: true,
+        });
+    }
+
     Some(MqttConfig {
         host,
         port,
@@ -283,6 +710,7 @@ fn get_mqtt_config(app: &AppHandle) -> Option<MqttConfig> {
         ssl,
         ws_path,
         tls_insecure,
+        lan_mode: false,
     })
 }
 
@@ -303,6 +731,18 @@ pub fn start_mqtt_client(app: AppHandle) {
             let config = get_mqtt_config(&app);
 
             if let Some(cfg) = config {
+                if cfg.lan_mode {
+                    if let Err(message) = ensure_lan_broker(&app).await {
+                        error!(">>> [MQTT] {}", message);
+                        MQTT_RUNNING.store(false, Ordering::Relaxed);
+                        MQTT_CONNECTED.store(false, Ordering::Relaxed);
+                        let _ = app.emit("mqtt-status", "disconnected");
+                        wait_or_restart(Duration::from_secs(10), generation).await;
+                        continue;
+                    }
+                } else {
+                    stop_lan_broker();
+                }
                 if !MQTT_RUNNING.load(Ordering::Relaxed) {
                     info!(">>> [MQTT] Enabling MQTT client");
                     MQTT_RUNNING.store(true, Ordering::Relaxed);
@@ -653,6 +1093,7 @@ pub fn start_mqtt_client(app: AppHandle) {
                                 break;
                             }
                             if get_mqtt_config(&app).is_none() {
+                                stop_lan_broker();
                                 info!(">>> [MQTT] Disabled. Stopping task.");
                                 MQTT_RUNNING.store(false, Ordering::Relaxed);
                                 MQTT_CONNECTED.store(false, Ordering::Relaxed);
@@ -662,10 +1103,13 @@ pub fn start_mqtt_client(app: AppHandle) {
                         }
                     }
                 }
-            } else if MQTT_RUNNING.load(Ordering::Relaxed) {
+            } else {
+                stop_lan_broker();
+                if MQTT_RUNNING.load(Ordering::Relaxed) {
                 info!(">>> [MQTT] Configuration invalid or disabled.");
                 MQTT_RUNNING.store(false, Ordering::Relaxed);
                 let _ = app.emit("mqtt-status", "disconnected");
+                }
             }
 
             // Reconnect promptly after an explicit stop/restart signal.
@@ -720,6 +1164,52 @@ mod tests {
         )
         .await
         .unwrap();
+    }
+
+
+    #[test]
+    fn lan_topic_wildcards_match() {
+        assert!(topic_matches("tiez/abc/#", "tiez/abc"));
+        assert!(topic_matches("tiez/abc/#", "tiez/abc/x/y"));
+        assert!(topic_matches("tiez/+/x", "tiez/abc/x"));
+        assert!(!topic_matches("tiez/abc/#", "tiez/other"));
+        assert!(!topic_matches("tiez/abc", "tiez/abc/x"));
+    }
+
+    #[tokio::test]
+    async fn lan_broker_forwards_publish_between_clients() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let shutdown = std::sync::Arc::new(tokio::sync::Notify::new());
+        let broker = tokio::spawn(run_lan_broker(listener, shutdown.clone()));
+
+        // Subscriber = TieZ itself.
+        let (sub_client, mut sub_loop) = AsyncClient::new(
+            MqttOptions::new("tiez-test-sub", "127.0.0.1", port), 10);
+        // Publisher = the phone (SmsForwarder).
+        let (pub_client, mut pub_loop) = AsyncClient::new(
+            MqttOptions::new("phone-test-pub", "127.0.0.1", port), 10);
+
+        let result = tokio::time::timeout(Duration::from_secs(10), async {
+            assert!(matches!(sub_loop.poll().await.unwrap(),
+                Event::Incoming(Incoming::ConnAck(_))));
+            sub_client.subscribe("tiez/test/#", QoS::AtLeastOnce).await.unwrap();
+            assert!(matches!(sub_loop.poll().await.unwrap(),
+                Event::Incoming(Incoming::SubAck(_))));
+            assert!(matches!(pub_loop.poll().await.unwrap(),
+                Event::Incoming(Incoming::ConnAck(_))));
+            pub_client.publish("tiez/test", QoS::AtMostOnce, false, "123456").await.unwrap();
+            loop {
+                if let Event::Incoming(Incoming::Publish(publish)) = sub_loop.poll().await.unwrap() {
+                    assert_eq!(publish.topic, "tiez/test");
+                    assert_eq!(&publish.payload[..], b"123456");
+                    break;
+                }
+            }
+        }).await;
+        shutdown.notify_waiters();
+        broker.abort();
+        result.unwrap();
     }
 
     async fn read_packet(stream: &mut tokio::net::TcpStream) -> (u8, Vec<u8>) {
