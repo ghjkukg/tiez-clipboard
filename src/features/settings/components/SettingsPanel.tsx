@@ -52,6 +52,7 @@ import SecureTransfer from "./SecureTransfer";
 import { useWideWindow } from "../../../shared/hooks/useWideWindow";
 import { usePaneWidth } from "../../../shared/hooks/usePaneWidth";
 import PaneDivider from "../../../shared/components/PaneDivider";
+import { getPluginState, subscribePlugins, renderPluginSettingsSection, type PluginSettingsSection } from "../../plugins/pluginEngine";
 import { CLOUD_SYNC_ENABLED } from "../../../shared/config/edition";
 import { getReleaseBuildInfo, type ReleaseBuildInfo } from "../../../shared/lib/releaseBuild";
 
@@ -327,6 +328,19 @@ const NAV_GROUPS: { labelKey: string; ids: string[] }[] = [
     { labelKey: "settings_nav_group_data", ids: ["secure_transfer", "data", "plugins"] }
 ];
 
+const PluginSectionNode = ({ section }: { section: PluginSettingsSection }) => {
+    const ref = useRef<HTMLDivElement | null>(null);
+    useEffect(() => {
+        if (ref.current) void renderPluginSettingsSection(section, ref.current);
+    }, [section]);
+    return (
+        <div className="settings-group">
+            <div className="group-header"><h3>{section.label}</h3></div>
+            <div ref={ref} />
+        </div>
+    );
+};
+
 const SettingsPanel = (props: SettingsPanelProps) => {
     const {
         t, theme, nativePalette, nativeCustomColor, setNativePalette, language, colorMode, showAppBorder, setShowAppBorder, showSourceAppIcon, setShowSourceAppIcon, hideUnselectedItemActions, setHideUnselectedItemActions,
@@ -392,6 +406,9 @@ const SettingsPanel = (props: SettingsPanelProps) => {
     const isWide = useWideWindow();
     const wideLayout = splitViewEnabled && isWide;
     const [activeSection, setActiveSection] = useState("general");
+    const [, setPluginTick] = useState(0);
+    useEffect(() => subscribePlugins(() => setPluginTick((n) => n + 1)), []);
+    const pluginSections = getPluginState().settingsSections;
     const [settingsQuery, setSettingsQuery] = useState("");
     const searchingSettings = settingsQuery.trim().length > 0;
     const settingsRootRef = useRef<HTMLDivElement | null>(null);
@@ -897,8 +914,20 @@ const SettingsPanel = (props: SettingsPanelProps) => {
                     {...groupState('plugins')}
                 />
             )
-        }
+        },
+        // Plugin-registered sections (TieZ.registerSettingsSection), in
+        // registration order after the built-in plugin settings.
+        ...pluginSections.map((section) => ({
+            id: `plugin:${section.key}`,
+            label: section.label,
+            node: <PluginSectionNode section={section} />
+        }))
     ];
+    const navGroups = NAV_GROUPS.map((group) =>
+        group.labelKey === "settings_nav_group_data"
+            ? { ...group, ids: [...group.ids, ...pluginSections.map((sec) => `plugin:${sec.key}`)] }
+            : group
+    );
 
     // Keep the reader's place when the layout flips (window resized, or the
     // two-column toggle itself switched off from the appearance section).
@@ -1032,7 +1061,7 @@ const SettingsPanel = (props: SettingsPanelProps) => {
                 style={navWidth != null ? { ["--settings-nav-width" as string]: `${navWidth}px` } : undefined}
             >
                 <nav ref={navRef} className="settings-nav" aria-label={t("settings")}>
-                    {NAV_GROUPS.map((group) => {
+                    {navGroups.map((group) => {
                         const items = group.ids.flatMap((id) => {
                             if (id === ADVANCED_ENTRY) {
                                 return [renderNavItem(
@@ -1131,7 +1160,7 @@ const SettingsPanel = (props: SettingsPanelProps) => {
                     <>
                         {/* The wide layout's sidebar groups, as an inset list:
                             a flat run of a dozen equal cards was hard to scan. */}
-                        {NAV_GROUPS.map((group) => {
+                        {navGroups.map((group) => {
                             const items = group.ids.flatMap((id) => {
                                 const Icon = SECTION_ICONS[id] ?? Info;
                                 const icon = <Icon className="settings-section-icon" size={16} strokeWidth={1.75} aria-hidden="true" />;
