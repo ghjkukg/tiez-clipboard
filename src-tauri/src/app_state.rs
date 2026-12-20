@@ -48,6 +48,8 @@ pub struct SettingsState {
     pub long_text_threshold_chars: AtomicU64,
     /// Write text arriving via MQTT/WebDAV sync to the system clipboard.
     pub sync_auto_copy: AtomicBool,
+    /// Skip clipboard content marked private (concealed) by the source app.
+    pub respect_concealed: AtomicBool,
 }
 
 impl SettingsState {
@@ -90,6 +92,7 @@ impl SettingsState {
             paste_mode,
             long_text_threshold_chars,
             sync_auto_copy,
+            respect_concealed,
         } = fresh;
         self.deduplicate.store(deduplicate.into_inner(), Ordering::Relaxed);
         self.persistent.store(persistent.into_inner(), Ordering::Relaxed);
@@ -125,6 +128,7 @@ impl SettingsState {
         *self.paste_mode.lock().unwrap() = paste_mode.into_inner().unwrap();
         self.long_text_threshold_chars.store(long_text_threshold_chars.into_inner(), Ordering::Relaxed);
         self.sync_auto_copy.store(sync_auto_copy.into_inner(), Ordering::Relaxed);
+        self.respect_concealed.store(respect_concealed.into_inner(), Ordering::Relaxed);
     }
 }
 
