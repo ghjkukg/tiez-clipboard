@@ -7,7 +7,8 @@
 
 use crate::app_state::AppDataDir;
 use crate::error::{AppError, AppResult};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use tauri::AppHandle;
 use std::path::{Path, PathBuf};
 use tauri::State;
 
@@ -248,6 +249,36 @@ pub fn ensure_example_plugins(state: State<'_, AppDataDir>) -> AppResult<usize> 
         written += 1;
     }
     Ok(written)
+}
+
+#[derive(Deserialize)]
+pub struct PluginTrayItemInput {
+    pub id: String,
+    pub label: String,
+}
+
+/// Replace the plugin-registered tray menu items (TieZ.registerTrayItem).
+/// Called by the frontend after every plugin (re)load with the full list.
+#[tauri::command]
+pub fn set_plugin_tray_items(app: AppHandle, items: Vec<PluginTrayItemInput>) {
+    let items = items
+        .into_iter()
+        .filter(|i| i.id.starts_with("plugin:") && !i.label.trim().is_empty())
+        .map(|i| (i.id, i.label.chars().take(60).collect()))
+        .collect();
+    crate::app::tray::set_plugin_tray_items(&app, items);
+}
+
+/// Flip the onCapture gate (TieZ.onCapture registered or not).
+#[tauri::command]
+pub fn set_plugin_capture_active(active: bool) {
+    crate::services::clipboard::set_plugin_capture_active(active);
+}
+
+/// Frontend answer to a `plugin-capture-request` event.
+#[tauri::command]
+pub fn plugin_capture_respond(id: u64, action: String, text: Option<String>) {
+    crate::services::clipboard::plugin_capture_respond(id, action, text);
 }
 
 #[cfg(test)]
