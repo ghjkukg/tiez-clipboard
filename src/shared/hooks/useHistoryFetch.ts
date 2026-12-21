@@ -5,6 +5,7 @@ import type { ClipboardEntry } from "../types";
 import type { ClipboardSortMode } from "../../features/app/types";
 import { isTauriRuntime } from "../lib/tauriRuntime";
 import { parseSearchQuery } from "../lib/searchQuery";
+import { applyListTransforms, applySearchFilters, applySearchQueryPlugins, hasListTransforms, hasSearchFilters } from "../../features/plugins/pluginEngine";
 
 interface UseHistoryFetchOptions {
   debouncedSearch: string;
@@ -75,7 +76,8 @@ export const useHistoryFetch = ({
         const hasSearch = debouncedSearch && debouncedSearch.trim().length > 0;
 
         if (hasSearch) {
-          const parsed = parseSearchQuery(debouncedSearch);
+          const pluginTerm = await applySearchQueryPlugins(debouncedSearch);
+          const parsed = parseSearchQuery(pluginTerm);
 
           try {
             const rawResults = await invoke<ClipboardEntry[]>("search_clipboard_history", {
@@ -90,6 +92,12 @@ export const useHistoryFetch = ({
             data = [];
           }
 
+          if (hasSearchFilters()) {
+            data = await applySearchFilters(debouncedSearch, data);
+          }
+          if (hasListTransforms()) {
+            data = await applyListTransforms(data, debouncedSearch);
+          }
           if (seq !== fetchSeqRef.current) return;
           // Search results are not paginated; always replace list and stop infinite loading.
           setHistory(data);
@@ -110,7 +118,11 @@ export const useHistoryFetch = ({
           if (seq !== fetchSeqRef.current) return;
 
           const hasMoreNow = rawData.length > loadCount;
-          const data = hasMoreNow ? rawData.slice(0, loadCount) : rawData;
+          let data = hasMoreNow ? rawData.slice(0, loadCount) : rawData;
+          if (reset && hasListTransforms()) {
+            data = await applyListTransforms(data, "");
+            if (seq !== fetchSeqRef.current) return;
+          }
 
           // Track total retrieved items across both session and DB items
           const itemsCount = data.length;
