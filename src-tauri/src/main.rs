@@ -257,6 +257,7 @@ fn main() -> AppResult<()> {
             app::commands::set_plugin_tray_items,
             app::commands::set_plugin_capture_active,
             app::commands::plugin_capture_respond,
+            app::commands::set_plugin_hotkeys,
             app::commands::open_file_with_default_app,
             app::commands::open_file_location,
             app::commands::set_data_path,
