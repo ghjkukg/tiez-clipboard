@@ -219,8 +219,11 @@ const SyncSettingsGroup = ({
                                 saveMqtt('mqtt_topic', topic);
                                 setMqttNotificationEnabled(true);
                                 saveMqtt('mqtt_notification_enabled', 'true');
-                                setSyncAutoCopy(true);
-                                runSettingInvoke(t, invoke('save_setting', { key: 'app.sync_auto_copy', value: 'true' }));
+                                // Presets must not turn auto-copy on: synced
+                                // notifications would overwrite whatever the
+                                // user just copied, breaking Ctrl+V.
+                                setSyncAutoCopy(false);
+                                runSettingInvoke(t, invoke('save_setting', { key: 'app.sync_auto_copy', value: 'false' }));
                                 setMqttEnabled(true);
                                 saveMqtt('mqtt_enabled', 'true');
                                 setModeNotice(t('mqtt_mode_switch_reexport'));
@@ -228,7 +231,7 @@ const SyncSettingsGroup = ({
                                 return;
                             }
                             // Server preset: public EMQX broker over TLS, a
-                            // hard-to-guess topic, sync + auto-copy on.
+                            // hard-to-guess topic, sync on, auto-copy off.
                             saveMqtt('mqtt_mode', 'server');
                             setMqttProtocol('mqtts://');
                             saveMqtt('mqtt_protocol', 'mqtts://');
@@ -245,8 +248,10 @@ const SyncSettingsGroup = ({
                             saveMqtt('mqtt_topic', topic);
                             setMqttNotificationEnabled(true);
                             saveMqtt('mqtt_notification_enabled', 'true');
-                            setSyncAutoCopy(true);
-                            runSettingInvoke(t, invoke('save_setting', { key: 'app.sync_auto_copy', value: 'true' }));
+                            // See LAN preset: auto-copy stays off so synced
+                            // text never overwrites the user's clipboard.
+                            setSyncAutoCopy(false);
+                            runSettingInvoke(t, invoke('save_setting', { key: 'app.sync_auto_copy', value: 'false' }));
                             setMqttEnabled(true);
                             saveMqtt('mqtt_enabled', 'true');
                         }}
