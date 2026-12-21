@@ -36,7 +36,12 @@ export const useUnreadableSecrets = () => {
         if (sectionKeys.length === 0) return;
         setKeys((current) => current.filter((key) => !sectionKeys.includes(key)));
         invoke("clear_undecryptable_settings", { keys: sectionKeys })
-            .catch((error) => console.error("Failed to clear unreadable settings", error));
+            .catch((error) => {
+                // The values are still unreadable; bring the badge back
+                // instead of pretending they were cleared.
+                console.error("Failed to clear unreadable settings", error);
+                setKeys((current) => [...new Set([...current, ...sectionKeys])]);
+            });
     }, [keys]);
 
     return { flaggedSections, acknowledge };
