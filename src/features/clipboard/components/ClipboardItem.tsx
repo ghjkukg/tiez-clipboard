@@ -1,3 +1,4 @@
+import { decoratePluginItem } from "../../plugins/pluginEngine";
 import { getAppliedNativePalette } from "../../../shared/config/themes";
 import { useRef, useId, useEffect, useLayoutEffect, useState, useMemo, memo } from "react";
 import { createPortal } from "react-dom";
@@ -2366,6 +2367,9 @@ const ClipboardItem = ({
                             ? renderSourceAppIcon(sourceAppIcon, item.content_type, item.source_app)
                             : getIcon(item.content_type)}
                         <span>{item.source_app}</span>
+                        {decoratePluginItem(item).map((d, i) => (
+                            <span key={i} title={d.title || d.badge} style={{ color: d.color || 'var(--accent-color)', fontSize: 10 }}>{d.badge}</span>
+                        ))}
                     </div>
                 </div>
 
