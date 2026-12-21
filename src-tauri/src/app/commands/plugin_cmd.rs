@@ -269,6 +269,46 @@ pub fn set_plugin_tray_items(app: AppHandle, items: Vec<PluginTrayItemInput>) {
     crate::app::tray::set_plugin_tray_items(&app, items);
 }
 
+/// Plugin global hotkeys: (key, combo) full list from the frontend after
+/// every plugin (re)load. Registered alongside the built-in hotkeys in
+/// sync_registered_hotkeys; a press emits `plugin-hotkey` with the key.
+pub static PLUGIN_HOTKEYS: std::sync::Mutex<Vec<(String, String)>> =
+    std::sync::Mutex::new(Vec::new());
+
+#[derive(Deserialize)]
+pub struct PluginHotkeyInput {
+    pub id: String,
+    pub combo: String,
+}
+
+#[tauri::command]
+pub fn set_plugin_hotkeys(app: AppHandle, items: Vec<PluginHotkeyInput>) {
+    let items: Vec<(String, String)> = items
+        .into_iter()
+        .filter(|i| !i.combo.trim().is_empty())
+        .take(64)
+        .map(|i| (i.id, i.combo))
+        .collect();
+    *PLUGIN_HOTKEYS.lock().unwrap() = items;
+    crate::app::commands::sync_registered_hotkeys_on_main_thread(&app);
+}
+
+/// Which plugin hotkey (if any) a pressed shortcut belongs to.
+pub fn plugin_hotkey_key(
+    shortcut: &tauri_plugin_global_shortcut::Shortcut,
+) -> Option<String> {
+    use tauri_plugin_global_shortcut::Shortcut;
+    let items = PLUGIN_HOTKEYS.lock().unwrap().clone();
+    for (key, combo) in items {
+        if let Ok(parsed) = combo.replace("Win", "Super").parse::<Shortcut>() {
+            if &parsed == shortcut {
+                return Some(key);
+            }
+        }
+    }
+    None
+}
+
 /// Flip the onCapture gate (TieZ.onCapture registered or not).
 #[tauri::command]
 pub fn set_plugin_capture_active(active: bool) {

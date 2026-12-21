@@ -153,6 +153,12 @@ pub fn sync_registered_hotkeys(app_handle: &AppHandle) -> AppResult<()> {
         }
     }
 
+    // Plugin global hotkeys (TieZ.registerHotkey with { global: true }).
+    let plugin_hotkeys = crate::app::commands::PLUGIN_HOTKEYS.lock().unwrap().clone();
+    for (_key, combo) in &plugin_hotkeys {
+        register(combo);
+    }
+
     first_error.map_or(Ok(()), Err)
 }
 
