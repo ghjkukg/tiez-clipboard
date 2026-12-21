@@ -20,6 +20,7 @@ import { getTagColor } from "../../../shared/lib/utils";
 import { isMacPlatform } from "../../../shared/lib/platform";
 import { TYPE_FILTERS } from "../../../shared/lib/typeFilters";
 import type { ClipboardSortMode } from "../types";
+import { getPluginState, runPluginToolbarButton, subscribePlugins } from "../../plugins/pluginEngine";
 
 interface AppHeaderProps {
   t: (key: string) => string;
@@ -163,6 +164,9 @@ const AppHeader = ({
     else if (box.right > rowBox.right) row.scrollLeft += box.right - rowBox.right;
   }, [typeFilter]);
 
+  const [, setPluginTick] = useState(0);
+  useEffect(() => subscribePlugins(() => setPluginTick((v) => v + 1)), []);
+  const pluginToolbarButtons = getPluginState().toolbarButtons;
   const headerTitle = showEmojiPanel
     ? t('emoji_panel')
     : showTagManager && tagManagerEnabled
@@ -224,6 +228,12 @@ const AppHeader = ({
         </div>
 
         <div className="header-actions">
+          {pluginToolbarButtons.map((btn) => (
+            <button key={btn.key} className="btn-icon" title={btn.label} aria-label={btn.label}
+              onClick={() => void runPluginToolbarButton(btn)}>
+              <span style={{ fontSize: 11 }}>{btn.label.slice(0, 2)}</span>
+            </button>
+          ))}
           {/* Pin Button */}
           <button
             className={`btn-icon header-pin-btn ${isWindowPinned ? 'active' : ''}`}
