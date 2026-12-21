@@ -63,34 +63,36 @@ fn quick_paste_modifier_from_settings() -> &'static str {
     // Runs for every key event system-wide inside a low-level hook: never
     // block on the lock (a contended lock stalls input and Windows drops
     // the hook) and never allocate.
-    if let Some(handle) = GLOBAL_APP_HANDLE.get() {
-        let settings = handle.state::<SettingsState>();
-        if let Ok(guard) = settings.quick_paste_modifier.try_lock() {
-            let modifier = guard.trim();
-            let result = if modifier.eq_ignore_ascii_case("ctrl")
-                || modifier.eq_ignore_ascii_case("control")
-            {
-                "ctrl"
-            } else if modifier.eq_ignore_ascii_case("alt")
-                || modifier.eq_ignore_ascii_case("option")
-            {
-                "alt"
-            } else if modifier.eq_ignore_ascii_case("shift") {
-                "shift"
-            } else if modifier.eq_ignore_ascii_case("win")
-                || modifier.eq_ignore_ascii_case("super")
-                || modifier.eq_ignore_ascii_case("command")
-                || modifier.eq_ignore_ascii_case("meta")
-            {
-                "win"
-            } else {
-                "disabled"
-            };
-            drop(guard);
-            return result;
-        }
+    let Some(handle) = GLOBAL_APP_HANDLE.get() else {
+        return "disabled";
+    };
+    let settings = handle.state::<SettingsState>();
+    // Clone out of the lock in one statement so no borrow of `settings`
+    // outlives it (if-let on try_lock extends the temporary's lifetime).
+    let modifier: Option<String> = settings
+        .quick_paste_modifier
+        .try_lock()
+        .ok()
+        .map(|guard| guard.clone());
+    let Some(modifier) = modifier else {
+        return "disabled";
+    };
+    let modifier = modifier.trim();
+    if modifier.eq_ignore_ascii_case("ctrl") || modifier.eq_ignore_ascii_case("control") {
+        "ctrl"
+    } else if modifier.eq_ignore_ascii_case("alt") || modifier.eq_ignore_ascii_case("option") {
+        "alt"
+    } else if modifier.eq_ignore_ascii_case("shift") {
+        "shift"
+    } else if modifier.eq_ignore_ascii_case("win")
+        || modifier.eq_ignore_ascii_case("super")
+        || modifier.eq_ignore_ascii_case("command")
+        || modifier.eq_ignore_ascii_case("meta")
+    {
+        "win"
+    } else {
+        "disabled"
     }
-    "disabled"
 }
 
 #[cfg(target_os = "windows")]
