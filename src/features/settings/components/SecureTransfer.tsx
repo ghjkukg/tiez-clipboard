@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { emit } from "@tauri-apps/api/event";
 import { open, save } from "@tauri-apps/plugin-dialog";
@@ -18,8 +18,11 @@ export default function SecureTransfer({ t, collapsed, onToggle }: SecureTransfe
   const [acknowledged, setAcknowledged] = useState(false);
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState("");
+  // `busy` is state: a same-tick double click would open two dialogs.
+  const runningRef = useRef(false);
 
   const run = async (importing: boolean) => {
+    if (runningRef.current) return;
     setStatus("");
     if (new TextEncoder().encode(password).length < 12) {
       setStatus(t("secure_transfer_password_short"));
@@ -33,7 +36,9 @@ export default function SecureTransfer({ t, collapsed, onToggle }: SecureTransfe
       setStatus(t("secure_transfer_ack_required"));
       return;
     }
+    runningRef.current = true;
     setBusy(true);
+    let attempted = false;
     try {
       const filters = [{ name: t("secure_transfer_file_filter"), extensions: ["tiezx"] }];
       const path = await withNativeDialog(
@@ -41,6 +46,7 @@ export default function SecureTransfer({ t, collapsed, onToggle }: SecureTransfe
         "settings:secure-transfer"
       );
       if (!path || typeof path !== "string") return;
+      attempted = true;
       const result = await invoke<{ transferred: number; excluded: number }>(
         importing ? "import_secure_transfer" : "export_secure_transfer",
         { path, password, acknowledgePlaintext: acknowledged }
@@ -55,9 +61,14 @@ export default function SecureTransfer({ t, collapsed, onToggle }: SecureTransfe
     } catch (error) {
       setStatus(formatError(error, t));
     } finally {
+      runningRef.current = false;
       setBusy(false);
-      setPassword("");
-      setConfirmation("");
+      // Cancelling the file dialog keeps the typed password; only an
+      // actual export/import attempt clears it.
+      if (attempted) {
+        setPassword("");
+        setConfirmation("");
+      }
     }
   };
 

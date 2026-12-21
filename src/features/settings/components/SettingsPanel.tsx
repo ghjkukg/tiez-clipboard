@@ -45,6 +45,7 @@ import DataSettingsGroup from "./groups/DataSettingsGroup";
 import PluginsSettingsGroup from "./groups/PluginsSettingsGroup";
 import FileTransferSettingsGroup from "./groups/FileTransferSettingsGroup";
 import { useUnreadableSecrets } from "../useUnreadableSecrets";
+import { parsePort, reportSettingError } from "../utils/settingError";
 import AiSettingsGroup from "./groups/AiSettingsGroup";
 import SettingsFooter from "./SettingsFooter";
 import { LabelWithHint, SettingsHintProvider } from "./SettingsHint";
@@ -429,14 +430,21 @@ const SettingsPanel = (props: SettingsPanelProps) => {
     });
 
     const applyFileServerPort = async (portStr: string) => {
-        const port = Number(portStr);
-        if (!Number.isInteger(port) || port < 1 || port > 65535) return;
+        const port = parsePort(portStr);
+        if (port === null) {
+            void emit("toast", t("port_invalid")).catch(() => undefined);
+            return;
+        }
         if (!fileServerEnabled) return;
+        // Blur fires whether or not the port changed (and Enter blurs too):
+        // restarting the server for the port it already runs on drops
+        // connected phones for nothing.
+        if (String(port) === actualPort) return;
         try {
             await invoke("toggle_file_server", { enabled: false });
             await invoke("toggle_file_server", { enabled: true, port });
         } catch (e) {
-            console.error(e);
+            reportSettingError(t, e, "settings_apply_failed");
         }
     };
 
@@ -451,6 +459,10 @@ const SettingsPanel = (props: SettingsPanelProps) => {
             });
             if (result === "success") {
                 setProfileStatuses(prev => ({ ...prev, [profile.id]: 'success' }));
+            } else {
+                // Any other reply used to leave the spinner running forever.
+                setProfileStatuses(prev => ({ ...prev, [profile.id]: 'error' }));
+                void emit("toast", `${t("ai_check_failed")}${formatError(result, t)}`);
             }
         } catch (e: unknown) {
             console.error("AI Check failed:", e);
@@ -498,11 +510,16 @@ const SettingsPanel = (props: SettingsPanelProps) => {
         let newProfiles: AiProfile[];
         if (profile.isNew) {
             const { isNew, id: _id, ...rest } = profile;
-            newProfiles = [...aiProfiles, { ...rest, id: Date.now().toString() }];
+            // Date.now() ids collide for profiles added in the same
+            // millisecond, and duplicate ids break edit/delete/assignment.
+            const id = typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+                ? crypto.randomUUID()
+                : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+            newProfiles = [...aiProfiles, { ...rest, model: rest.model.trim(), baseUrl: rest.baseUrl.trim(), id }];
         } else {
             if (!profile.id) return;
             const { isNew, ...rest } = profile;
-            const updatedProfile: AiProfile = { ...rest, id: profile.id };
+            const updatedProfile: AiProfile = { ...rest, model: rest.model.trim(), baseUrl: rest.baseUrl.trim(), id: profile.id };
             newProfiles = aiProfiles.map(p => p.id === profile.id ? updatedProfile : p);
         }
         commitAiProfiles(newProfiles);
@@ -517,23 +534,31 @@ const SettingsPanel = (props: SettingsPanelProps) => {
         getVersion()
             .then(v => setAppVersion(v))
             .catch(err => {
+                // Leave it empty (the footer hides it) rather than showing
+                // a made-up version number.
                 console.error("Failed to get version:", err);
-                setAppVersion("0.2.0");
+                setAppVersion("");
             });
-        getReleaseBuildInfo().then(setReleaseBuildInfo);
+        getReleaseBuildInfo().then(setReleaseBuildInfo).catch(console.error);
 
+        let disposed = false;
         const unlistenMqtt = listen<string>("mqtt-status", (event) => {
-            console.log('[MQTT STATUS] Received status:', event.payload);
             setMqttStatus(event.payload as "connected" | "disconnected" | "connecting");
+        }).catch((error) => {
+            console.error(error);
+            return () => undefined;
         });
 
         let unlistenCloud: Promise<() => void> | null = null;
         if (CLOUD_SYNC_ENABLED) {
             unlistenCloud = listen<CloudSyncStatusPayload>("cloud-sync-status", (event) => {
                 setCloudSyncStatus(event.payload);
+            }).catch((error) => {
+                console.error(error);
+                return () => undefined;
             });
             invoke<CloudSyncStatusPayload>("get_cloud_sync_status")
-                .then(setCloudSyncStatus)
+                .then((status) => { if (!disposed) setCloudSyncStatus(status); })
                 .catch(console.error);
         }
 
@@ -541,17 +566,16 @@ const SettingsPanel = (props: SettingsPanelProps) => {
             invoke<boolean>("get_mqtt_status"),
             invoke<boolean>("get_mqtt_running")
         ]).then(([connected, running]) => {
-            console.log('[MQTT INIT] connected:', connected, 'running:', running);
+            if (disposed) return;
             if (connected) {
                 setMqttStatus("connected");
             } else if (running) {
                 setMqttStatus("connecting");
-            } else {
-                console.log('[MQTT INIT] Keeping default disconnected state');
             }
         }).catch(console.error);
 
         return () => {
+            disposed = true;
             unlistenMqtt.then(f => f());
             if (unlistenCloud) {
                 unlistenCloud.then(f => f());
@@ -565,7 +589,7 @@ const SettingsPanel = (props: SettingsPanelProps) => {
 
     // Narrow windows show an accordion of collapsible groups. Wide ones list the
     // sections on the left and show the selected group, always open, on the right.
-    const { key: e2eKey, save: saveE2eKey } = useE2eKey();
+    const { key: e2eKey, save: saveE2eKey, loadFailed: e2eKeyLoadFailed } = useE2eKey();
     const groupState = (id: string) => wideLayout || searchingSettings
         ? { collapsed: false, onToggle: noop }
         : { collapsed: collapsedGroups[id], onToggle: () => toggleGroup(id) };
@@ -954,6 +978,10 @@ const SettingsPanel = (props: SettingsPanelProps) => {
     // expanded (below) and rows whose visible text doesn't match are hidden.
     // DOM text keeps this working for every group without per-row metadata;
     // the advanced subpage and the about footer are not searched.
+    // No dep list on purpose: rows revealed or relabelled while a query is
+    // active must be re-filtered. The count state settles (same value
+    // bails out), so this cannot loop.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
     useEffect(() => {
         const root = settingsRootRef.current;
         if (!root) return;
@@ -991,7 +1019,7 @@ const SettingsPanel = (props: SettingsPanelProps) => {
             matches += visible;
         });
         setSettingsMatchCount(matches);
-    }, [settingsQuery, searchingSettings, wideLayout]);
+    });
 
     const footer = (
         <SettingsFooter
@@ -1108,6 +1136,9 @@ const SettingsPanel = (props: SettingsPanelProps) => {
     return (
         <SettingsHintProvider>
             <div className="settings-panel-root" ref={settingsRootRef}>
+                {e2eKeyLoadFailed && (
+                    <div className="settings-notice" role="alert"><span>{t("e2e_load_failed")}</span></div>
+                )}
                 {settingsSubpage !== "advanced" && (
                     <div className="settings-search-box">
                         <Search size={14} aria-hidden="true" />

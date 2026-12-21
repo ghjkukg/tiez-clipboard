@@ -8,6 +8,7 @@ import {
     requestBetaUpdateDialog
 } from "../../../shared/hooks/useAutoUpdate";
 import type { ReleaseChannel } from "../../../shared/lib/releaseBuild";
+import { reportSettingError, runSettingInvoke } from "../utils/settingError";
 
 interface BetaUpdatesSettingProps {
     t: (key: string) => string;
@@ -27,14 +28,24 @@ const BetaUpdatesSetting = ({ t, releaseChannel, portable }: BetaUpdatesSettingP
 
     useEffect(() => {
         if (!shown) return;
+        let disposed = false;
         invoke<Record<string, string>>("get_settings")
-            .then((settings) => setEnabled(settings[RECEIVE_BETA_SETTING] === "true"))
-            .catch(console.error);
+            .then((settings) => { if (!disposed) setEnabled(settings[RECEIVE_BETA_SETTING] === "true"); })
+            .catch((error) => { if (!disposed) reportSettingError(t, error, "settings_load_failed"); });
         let unlisten: (() => void) | undefined;
         listen<string | null>(BETA_AVAILABLE_EVENT, (event) => setBetaVersion(event.payload))
-            .then((fn) => { unlisten = fn; });
-        return () => unlisten?.();
-    }, [shown]);
+            .then((fn) => {
+                // Unmounted before the listener landed: drop it now
+                // instead of leaking it for the app's lifetime.
+                if (disposed) fn();
+                else unlisten = fn;
+            })
+            .catch(console.error);
+        return () => {
+            disposed = true;
+            unlisten?.();
+        };
+    }, [shown, t]);
 
     if (!shown) return null;
 
@@ -59,7 +70,7 @@ const BetaUpdatesSetting = ({ t, releaseChannel, portable }: BetaUpdatesSettingP
                     onChange={(e) => {
                         const value = e.target.checked;
                         setEnabled(value);
-                        invoke("save_setting", { key: RECEIVE_BETA_SETTING, value: String(value) }).catch(console.error);
+                        runSettingInvoke(t, invoke("save_setting", { key: RECEIVE_BETA_SETTING, value: String(value) }), () => setEnabled(!value));
                     }}
                 />
                 <div className="toggle"><div className="left" /><div className="right" /></div>

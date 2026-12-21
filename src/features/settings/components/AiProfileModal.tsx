@@ -148,8 +148,8 @@ const AiProfileModal = ({ editingProfile, t, onClose, onSave, setEditingProfile 
                         <button
                             type="button"
                             className="modal-button primary"
-                            disabled={!editingProfile.baseUrl.trim()}
-                            title={editingProfile.baseUrl.trim() ? undefined : t("ai_url_required")}
+                            disabled={!editingProfile.baseUrl.trim() || !editingProfile.model.trim()}
+                            title={!editingProfile.baseUrl.trim() ? t("ai_url_required") : !editingProfile.model.trim() ? t("ai_model_required") : undefined}
                             onClick={() => onSave(editingProfile)}
                         >
                             {t("ai_save_profile")}

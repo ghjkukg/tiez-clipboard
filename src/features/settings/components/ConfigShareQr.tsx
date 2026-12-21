@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { QRCodeCanvas } from "qrcode.react";
 
 interface ConfigShareQrProps {
@@ -17,6 +17,11 @@ interface ConfigShareQrProps {
 // settings panel is open (screenshots, screen sharing).
 const ConfigShareQr = ({ value, title, hint, emptyHint, ready, revealLabel, revealHint }: ConfigShareQrProps) => {
   const [revealed, setRevealed] = useState(false);
+  // Becoming unready (a field cleared) re-arms the reveal: without this,
+  // refilling the field brought the password QR back on screen by itself.
+  useEffect(() => {
+    if (!ready) setRevealed(false);
+  }, [ready]);
   const shown = ready && revealed;
   return (
     <div className="config-share-panel">

@@ -4,6 +4,7 @@ import { openUrl } from "@tauri-apps/plugin-opener";
 import appLogo from "../../../../src-tauri/icons/128x128@2x.png";
 import type { ReleaseChannel } from "../../../shared/lib/releaseBuild";
 import BetaUpdatesSetting from "./BetaUpdatesSetting";
+import { reportSettingError } from "../utils/settingError";
 
 interface SettingsAboutProps {
     t: (key: string) => string;
@@ -46,7 +47,7 @@ const SettingsAbout = ({ t, appVersion, releaseChannel, portable, updateButton, 
         <section className="settings-about-resources" aria-labelledby="settings-about-links-title">
             <h3 id="settings-about-links-title">{t("about_links")}</h3>
             <div className="settings-about-links">
-                <button type="button" className="settings-about-link" onClick={() => void openUrl("https://tiez.name666.top/")}>
+                <button type="button" className="settings-about-link" onClick={() => { void openUrl("https://tiez.name666.top/").catch((error) => reportSettingError(t, error, "open_failed")); }}>
                     <Globe size={18} aria-hidden="true" />
                     <span className="settings-about-link-text">
                         <strong>{t("official_website")}</strong>
@@ -54,7 +55,7 @@ const SettingsAbout = ({ t, appVersion, releaseChannel, portable, updateButton, 
                     </span>
                     <ExternalLink size={14} className="settings-about-link-end" aria-hidden="true" />
                 </button>
-                <button type="button" className="settings-about-link" onClick={() => void openUrl("https://github.com/jimuzhe/tiez-clipboard")}>
+                <button type="button" className="settings-about-link" onClick={() => { void openUrl("https://github.com/jimuzhe/tiez-clipboard").catch((error) => reportSettingError(t, error, "open_failed")); }}>
                     <Github size={18} aria-hidden="true" />
                     <span className="settings-about-link-text">
                         <strong>GitHub</strong>

@@ -5,6 +5,7 @@ import AppModal from "../../../shared/components/AppModal";
 import type { InstalledAppOption } from "../../app/types";
 import { withNativeDialog } from "../../../shared/lib/focus";
 import { isMacPlatform } from "../../../shared/lib/platform";
+import { reportSettingError } from "../utils/settingError";
 
 // macOS apps are .app bundles in /Applications; the Windows kinds can't be picked there.
 const browseOptions = () => isMacPlatform()
@@ -80,7 +81,7 @@ const AppSelectorModal = ({ show, installedApps, theme, colorMode, t, onClose, o
                             onClose();
                         }
                     } catch (err) {
-                        console.error(err);
+                        reportSettingError(t, err, "open_failed");
                     }
                 }}
             >

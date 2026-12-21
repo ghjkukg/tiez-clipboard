@@ -8,6 +8,7 @@ import {
 import SettingsAbout from "./SettingsAbout";
 import BetaUpdatesSetting from "./BetaUpdatesSetting";
 import type { ReleaseChannel } from "../../../shared/lib/releaseBuild";
+import { reportSettingError } from "../utils/settingError";
 
 interface SettingsFooterProps {
     expanded?: boolean;
@@ -34,8 +35,14 @@ const SettingsFooter = ({
     emailCopied,
     setEmailCopied
 }: SettingsFooterProps) => {
-    const copyEmail = () => {
-        navigator.clipboard.writeText('tiez@name666.top');
+    const copyEmail = async () => {
+        try {
+            await navigator.clipboard.writeText('tiez@name666.top');
+        } catch (error) {
+            // Don't claim "copied" when the clipboard write was rejected.
+            reportSettingError(t, error, "copy_failed");
+            return;
+        }
         setEmailCopied(true);
         setTimeout(() => setEmailCopied(false), 2000);
     };
@@ -50,21 +57,31 @@ const SettingsFooter = ({
                 const requestId = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
                 let settled = false;
                 let timeoutId: number | undefined;
-                const unlisten = await listen<UpdateCheckResult>(CHECK_RESULT_EVENT, (event) => {
-                    if (event.payload.requestId !== requestId || settled) return;
-                    settled = true;
-                    if (timeoutId !== undefined) window.clearTimeout(timeoutId);
-                    unlisten();
+                let unlisten: () => void;
+                try {
+                    unlisten = await listen<UpdateCheckResult>(CHECK_RESULT_EVENT, (event) => {
+                        if (event.payload.requestId !== requestId || settled) return;
+                        settled = true;
+                        if (timeoutId !== undefined) window.clearTimeout(timeoutId);
+                        unlisten();
 
-                    const labels: Record<UpdateCheckResult["status"], string> = {
-                        available: t('new_version_found'),
-                        "up-to-date": t('up_to_date'),
-                        error: t('checking_failed'),
-                        portable: t('portable_manual_update')
-                    };
-                    setUpdateStatus(labels[event.payload.status]);
-                    window.setTimeout(() => setUpdateStatus(''), event.payload.status === "portable" ? 4000 : 2000);
-                });
+                        const labels: Record<UpdateCheckResult["status"], string> = {
+                            available: t('new_version_found'),
+                            "up-to-date": t('up_to_date'),
+                            error: t('checking_failed'),
+                            portable: t('portable_manual_update')
+                        };
+                        setUpdateStatus(labels[event.payload.status]);
+                        window.setTimeout(() => setUpdateStatus(''), event.payload.status === "portable" ? 4000 : 2000);
+                    });
+                } catch (error) {
+                    // Without this the button stayed on "checking…" (and
+                    // disabled) forever when the listener failed to attach.
+                    console.error(error);
+                    setUpdateStatus(t('checking_failed'));
+                    window.setTimeout(() => setUpdateStatus(''), 2000);
+                    return;
+                }
 
                 timeoutId = window.setTimeout(() => {
                     if (settled) return;
@@ -74,7 +91,15 @@ const SettingsFooter = ({
                     window.setTimeout(() => setUpdateStatus(''), 2000);
                 }, 12000);
 
-                await emit("check-update-manually", { requestId });
+                await emit("check-update-manually", { requestId }).catch((error) => {
+                    if (settled) return;
+                    settled = true;
+                    window.clearTimeout(timeoutId);
+                    unlisten();
+                    console.error(error);
+                    setUpdateStatus(t('checking_failed'));
+                    window.setTimeout(() => setUpdateStatus(''), 2000);
+                });
             }}
             disabled={!!updateStatus}
             style={expanded ? undefined : {
@@ -136,7 +161,7 @@ const SettingsFooter = ({
                         justifyContent: 'center',
                         marginBottom: '0'
                     }}
-                    onClick={copyEmail}
+                    onClick={() => void copyEmail()}
                 >
                     <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
                         <MessageSquare size={16} />
@@ -195,7 +220,7 @@ const SettingsFooter = ({
                     justifyContent: 'center',
                     gap: '8px'
                 }}>
-                    <span>TieZ {appVersion ? `v${appVersion}` : "v0.2.0"}</span>
+                    <span>TieZ{appVersion ? ` v${appVersion}` : ""}</span>
                     {releaseChannel === "beta" && (
                         <span className="settings-version-badge beta">Beta</span>
                     )}
@@ -214,7 +239,7 @@ const SettingsFooter = ({
                 </div>
                 <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '10px', flexWrap: 'wrap' }}>
                     <button
-                        onClick={() => openUrl('https://tiez.name666.top/')}
+                        onClick={() => { void openUrl('https://tiez.name666.top/').catch((error) => reportSettingError(t, error, "open_failed")); }}
                         style={{
                             fontSize: 'var(--font-size-xs)',
                             color: 'var(--accent-color)',
@@ -232,7 +257,7 @@ const SettingsFooter = ({
                         {t('official_website')}
                     </button>
                     <button
-                        onClick={() => openUrl('https://github.com/jimuzhe/tiez-clipboard')}
+                        onClick={() => { void openUrl('https://github.com/jimuzhe/tiez-clipboard').catch((error) => reportSettingError(t, error, "open_failed")); }}
                         style={{
                             fontSize: 'var(--font-size-xs)',
                             color: 'var(--accent-color)',
