@@ -118,7 +118,7 @@ pub async fn open_content(
         ),
     };
 
-    let path_str = temp_path.to_str().unwrap().to_string();
+    let path_str = temp_path.to_string_lossy().into_owned();
     let file_path_clone = temp_path.clone();
 
     // Launch the file with appropriate application

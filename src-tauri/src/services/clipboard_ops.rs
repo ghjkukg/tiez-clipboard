@@ -325,6 +325,13 @@ pub fn write_synced_text_to_clipboard(app_handle: &tauri::AppHandle, text: &str)
     if !enabled || text.is_empty() {
         return false;
     }
+    // onPaste transforms what lands on the clipboard; the history entry the
+    // caller records keeps the synced original. Blocking is safe here: both
+    // callers run on worker threads, and the gate is off without a frontend
+    // heartbeat.
+    let transformed =
+        crate::services::clipboard::apply_plugin_paste_blocking(app_handle, text, 0, "text");
+    let text = transformed.as_str();
     let (content_hash, current_time) = calculate_content_hash(text);
     crate::LAST_APP_SET_HASH.store(content_hash, Ordering::SeqCst);
     crate::LAST_APP_SET_HASH_ALT.store(0, Ordering::SeqCst);
@@ -539,6 +546,11 @@ async fn copy_to_clipboard_inner(
     paste_with_format: Option<bool>,
     move_to_top: Option<bool>,
     content_override: Option<String>,
+    // True only for pastes Rust starts itself (quick-paste keys, plain-paste
+    // hotkey): the frontend already ran onPaste for its own pastes, and it
+    // sends no override when the text was unchanged, so re-running here
+    // would double-apply plugin side effects.
+    apply_paste_plugins: bool,
 ) -> AppResult<()> {
     // Without paste permission the item is still copied, so the user can press
     // Cmd+V themselves (what the permission prompt tells them); only the
@@ -584,6 +596,22 @@ async fn copy_to_clipboard_inner(
         html_content = None;
     }
     content = with_current_entry_file(&app_handle, &content_type, content);
+    if apply_paste_plugins
+        && (paste || paste_blocked)
+        && matches!(content_type.as_str(), "text" | "code" | "url" | "rich_text")
+    {
+        let transformed = crate::services::clipboard::apply_plugin_paste(
+            &app_handle,
+            content.clone(),
+            id,
+            &content_type,
+        )
+        .await;
+        if transformed != content {
+            content = transformed;
+            html_content = None;
+        }
+    }
     if paste || paste_blocked {
         if let Some((path, file_type)) =
             maybe_convert_long_text_for_paste(&app_handle, &content, &content_type)
@@ -706,6 +734,7 @@ pub async fn copy_to_clipboard(
         paste_with_format,
         move_to_top,
         content_override,
+        false,
     )
     .await
 }
@@ -847,6 +876,7 @@ pub async fn paste_history_item_by_index(
         None,
         None,
         None,
+        true,
     )
     .await
 }
@@ -2173,10 +2203,11 @@ fn paste_latest(app_handle: tauri::AppHandle, with_format: bool) {
 
         if let Ok(items) = history {
             if let Some(item) = items.first() {
-                let _ = copy_to_clipboard(
+                let _paste_guard = PASTE_LOCK.lock().await;
+                let _ = copy_to_clipboard_inner(
                     app_handle_clone.clone(),
-                    app_handle_clone.state::<DbState>(),
-                    app_handle_clone.state::<SessionHistory>(),
+                    &app_handle_clone.state::<DbState>(),
+                    &app_handle_clone.state::<SessionHistory>(),
                     item.content.clone(),
                     item.content_type.clone(),
                     true, // paste
@@ -2185,6 +2216,7 @@ fn paste_latest(app_handle: tauri::AppHandle, with_format: bool) {
                     Some(with_format),
                     None,
                     None,
+                    true,
                 )
                 .await;
             }

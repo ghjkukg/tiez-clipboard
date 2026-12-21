@@ -72,12 +72,23 @@ fn reconnect_delay(attempt: u32) -> Duration {
 }
 
 async fn wait_or_restart(delay: Duration, generation: u64) {
-    if MQTT_GENERATION.load(Ordering::Relaxed) != generation {
-        return;
-    }
-    tokio::select! {
-        _ = restart_signal().notified() => {},
-        _ = sleep(delay) => {},
+    // A restart that happened before this wait stored a Notify permit; the
+    // first notified() below consumes it instantly. Only a generation change
+    // (a restart during the wait) may cut the backoff short, otherwise a
+    // stale permit turns the reconnect delay into a tight loop.
+    let deadline = tokio::time::Instant::now() + delay;
+    loop {
+        if MQTT_GENERATION.load(Ordering::Relaxed) != generation {
+            return;
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return;
+        }
+        tokio::select! {
+            _ = restart_signal().notified() => {},
+            _ = sleep(remaining) => return,
+        }
     }
 }
 
@@ -185,10 +196,18 @@ async fn ensure_lan_broker(app: &AppHandle) -> Result<(), String> {
         .await
         .map_err(|e| {
             let message = format!("局域网同步端口 {} 启动失败：{}（端口可能被占用）", LAN_MQTT_PORT, e);
-            if let Ok(mut error) = lan_broker_error().lock() {
-                *error = Some(message.clone());
+            // Retries back off, but still: only notify on a changed error.
+            let changed = lan_broker_error()
+                .lock()
+                .map(|mut error| {
+                    let changed = error.as_deref() != Some(message.as_str());
+                    *error = Some(message.clone());
+                    changed
+                })
+                .unwrap_or(true);
+            if changed {
+                let _ = app.emit("mqtt-lan-error", message.clone());
             }
-            let _ = app.emit("mqtt-lan-error", message.clone());
             message
         })?;
     if let Ok(mut error) = lan_broker_error().lock() {
@@ -733,11 +752,18 @@ pub fn start_mqtt_client(app: AppHandle) {
             if let Some(cfg) = config {
                 if cfg.lan_mode {
                     if let Err(message) = ensure_lan_broker(&app).await {
-                        error!(">>> [MQTT] {}", message);
+                        // Port taken by another app: back off like a failed
+                        // connection instead of retrying (and logging) every
+                        // 10 s forever.
+                        let attempts =
+                            MQTT_RECONNECT_ATTEMPTS.fetch_add(1, Ordering::Relaxed) + 1;
+                        if attempts == 1 {
+                            error!(">>> [MQTT] {}", message);
+                        }
                         MQTT_RUNNING.store(false, Ordering::Relaxed);
                         MQTT_CONNECTED.store(false, Ordering::Relaxed);
                         let _ = app.emit("mqtt-status", "disconnected");
-                        wait_or_restart(Duration::from_secs(10), generation).await;
+                        wait_or_restart(reconnect_delay(attempts), generation).await;
                         continue;
                     }
                 } else {
@@ -956,8 +982,11 @@ pub fn start_mqtt_client(app: AppHandle) {
 
                 let sub_topic = format!("{}/#", cfg.topic);
                 if let Err(e) = client.subscribe(sub_topic.clone(), QoS::AtLeastOnce).await {
+                    let attempts = MQTT_RECONNECT_ATTEMPTS.fetch_add(1, Ordering::Relaxed) + 1;
                     error!(">>> [MQTT] Subscribe failed: {:?}", e);
-                    wait_or_restart(Duration::from_secs(2), generation).await;
+                    MQTT_CONNECTED.store(false, Ordering::Relaxed);
+                    let _ = app.emit("mqtt-status", "disconnected");
+                    wait_or_restart(reconnect_delay(attempts), generation).await;
                     continue;
                 }
                 info!(">>> [MQTT] Subscribed to {}", sub_topic);
@@ -1047,6 +1076,9 @@ pub fn start_mqtt_client(app: AppHandle) {
                                             payload_trimmed.to_string()
                                         };
 
+                                        if final_content.trim().is_empty() {
+                                            continue;
+                                        }
                                         apply_incoming_text(&app, final_content.clone());
                                         notify_incoming_message(&app, &final_content);
                                     }
@@ -1359,9 +1391,12 @@ fn notify_incoming_message(app: &AppHandle, content: &str) {
 /// Incoming texts go through one worker so they reach the clipboard in the
 /// order they arrived (a blocking task each could finish out of order).
 fn apply_incoming_text(app: &AppHandle, text: String) {
-    static WORKER: OnceLock<Mutex<std::sync::mpsc::Sender<(AppHandle, String)>>> = OnceLock::new();
+    // Bounded: a flooding publisher must not pile unbounded large texts in
+    // memory behind the single worker. Newest is dropped past the cap.
+    static WORKER: OnceLock<Mutex<std::sync::mpsc::SyncSender<(AppHandle, String)>>> =
+        OnceLock::new();
     let sender = WORKER.get_or_init(|| {
-        let (tx, rx) = std::sync::mpsc::channel::<(AppHandle, String)>();
+        let (tx, rx) = std::sync::mpsc::sync_channel::<(AppHandle, String)>(64);
         std::thread::spawn(move || {
             for (app, text) in rx {
                 write_incoming_text(&app, text);
@@ -1369,10 +1404,14 @@ fn apply_incoming_text(app: &AppHandle, text: String) {
         });
         Mutex::new(tx)
     });
-    let _ = sender
+    if sender
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .send((app.clone(), text));
+        .try_send((app.clone(), text))
+        .is_err()
+    {
+        info!(">>> [MQTT] Incoming queue full; dropped a synced text");
+    }
 }
 
 fn write_incoming_text(app: &AppHandle, text: String) {

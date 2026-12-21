@@ -12,7 +12,7 @@ pub fn get_paste_queue(state: State<'_, PasteQueue>) -> Vec<i64> {
         .inner()
         .0
         .lock()
-        .unwrap()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
         .items
         .iter()
         .copied()
@@ -26,12 +26,12 @@ pub fn set_paste_queue(
     item_ids: Vec<i64>,
 ) -> AppResult<()> {
     if item_ids.is_empty() {
-        state.inner().0.lock().unwrap().items.clear();
+        state.inner().0.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).items.clear();
         let _ = sync_registered_hotkeys(&app_handle);
         return Ok(());
     }
 
-    let mut queue = state.inner().0.lock().unwrap();
+    let mut queue = state.inner().0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     queue.items.clear();
     for id in item_ids {
         queue.items.push_back(id);
@@ -40,38 +40,9 @@ pub fn set_paste_queue(
     queue.last_pasted_content = None;
     drop(queue);
 
-    // Automatically prepare the first item
-    prepare_next_paste_item(&app_handle);
     let _ = sync_registered_hotkeys(&app_handle);
 
     Ok(())
-}
-
-fn prepare_next_paste_item(app_handle: &tauri::AppHandle) {
-    let state = app_handle.state::<PasteQueue>();
-    let db_state = app_handle.state::<DbState>();
-    let session = app_handle.state::<SessionHistory>();
-
-    let next_id = {
-        let queue = state.inner().0.lock().unwrap();
-        queue.items.front().copied()
-    };
-
-    if let Some(id) = next_id {
-        // Find content
-        let content_opt = if id < 0 {
-            let s = session.inner().0.lock().unwrap();
-            s.iter().find(|i| i.id == id).map(|i| i.content.clone())
-        } else {
-            db_state.repo.get_entry_content(id).unwrap_or(None)
-        };
-
-        if let Some(_) = content_opt {
-            // Logic to prepare next item
-        }
-    } else {
-        let _ = app_handle.emit("queue-finished", ());
-    }
 }
 
 #[tauri::command]
@@ -100,7 +71,7 @@ async fn paste_next_step_inner(app_handle: tauri::AppHandle) {
 
     // 1. Pop item from queue (Scope the lock)
     let id_opt = {
-        let mut queue = state.inner().0.lock().unwrap();
+        let mut queue = state.inner().0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         queue.last_action_was_paste = true;
         queue.items.pop_front()
     };
@@ -108,7 +79,7 @@ async fn paste_next_step_inner(app_handle: tauri::AppHandle) {
     if let Some(id) = id_opt {
         // 2. Get Content (DB Lock acquired here, safe because Queue lock is released)
         let entry_opt = if id < 0 {
-            let s = session.inner().0.lock().unwrap();
+            let s = session.inner().0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             s.iter().find(|i| i.id == id).cloned()
         } else {
             db_state.repo.get_entry_by_id(id).unwrap_or(None)
@@ -122,6 +93,22 @@ async fn paste_next_step_inner(app_handle: tauri::AppHandle) {
                 entry.content,
             );
             let mut html_content = entry.html_content;
+            // Rust-initiated paste: run onPaste through the frontend bridge
+            // (no-op without its heartbeat). last_pasted_content below is set
+            // from the transformed text, so the monitor echo stays suppressed.
+            if matches!(c_type.as_str(), "text" | "code" | "url" | "rich_text") {
+                let transformed = crate::services::clipboard::apply_plugin_paste(
+                    &app_handle,
+                    content.clone(),
+                    id,
+                    &c_type,
+                )
+                .await;
+                if transformed != content {
+                    content = transformed;
+                    html_content = None;
+                }
+            }
             if let Some((path, file_type)) =
                 crate::services::clipboard_ops::maybe_convert_long_text_for_paste(
                     &app_handle,
@@ -138,7 +125,7 @@ async fn paste_next_step_inner(app_handle: tauri::AppHandle) {
             // CRITICAL: Update last_pasted_content BEFORE modifying clipboard to prevent race condition
             // where the monitor sees the change before we've marked it as an echo.
             {
-                let mut queue = state.inner().0.lock().unwrap();
+                let mut queue = state.inner().0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                 queue.last_pasted_content = Some(content.clone());
             }
 
@@ -158,9 +145,10 @@ async fn paste_next_step_inner(app_handle: tauri::AppHandle) {
             .await
             {
                 Err(err) => {
-                    eprintln!(
-                        "[ERROR] Failed to prepare clipboard payload for sequential paste: {err}"
+                    crate::error!(
+                        ">>> [PASTE] Sequential paste failed to prepare clipboard: {err}"
                     );
+                    let _ = app_handle.emit("paste-failed", err.to_string());
                     // Item already popped; mark progress so the queue can continue on next step.
                     let _ = app_handle.emit("queue-item-pasted", id);
                 }
@@ -230,8 +218,8 @@ async fn paste_next_step_inner(app_handle: tauri::AppHandle) {
                         Some(&c_type),
                     );
 
-                    // Settle time
-                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    // Settle time (async: a std sleep here stalls a runtime worker)
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
 
                     // 7. Perform deletion if delete_after_paste is enabled
                     let delete_after_paste = {
@@ -243,7 +231,7 @@ async fn paste_next_step_inner(app_handle: tauri::AppHandle) {
 
                     if delete_after_paste && !is_pinned && !has_tags {
                         {
-                            let mut s = session.inner().0.lock().unwrap();
+                            let mut s = session.inner().0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                             if let Some(pos) = s.iter().position(|i| i.id == id) {
                                 s.remove(pos);
                             }
@@ -251,7 +239,7 @@ async fn paste_next_step_inner(app_handle: tauri::AppHandle) {
 
                         if id > 0 {
                             let app_data = app_handle.state::<AppDataDir>();
-                            let data_dir = app_data.0.lock().unwrap();
+                            let data_dir = app_data.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                             if db_state.repo.delete_after_paste(id, Some(&data_dir)).is_ok() {
                                 let _ = app_handle.emit("clipboard-removed", id);
                             }
@@ -265,13 +253,18 @@ async fn paste_next_step_inner(app_handle: tauri::AppHandle) {
                     let _ = app_handle.emit("queue-item-pasted", id);
                 }
             }
+        } else {
+            // Entry deleted after queueing: tell the UI instead of stalling
+            // the queue silently, and let the next press continue.
+            let _ = app_handle.emit("queue-item-pasted", id);
+            let _ = app_handle.emit("paste-failed", "队列中的条目已不存在，已跳过。");
         }
     } else {
         let _ = app_handle.emit("queue-finished", ());
     }
 
     let queue_empty = {
-        let queue = state.inner().0.lock().unwrap();
+        let queue = state.inner().0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         queue.items.is_empty()
     };
     if queue_empty {
