@@ -121,14 +121,71 @@ pub fn set_deduplication(
         .set("app.deduplicate", &enabled.to_string());
 }
 
+
+/// Settings are stored as strings, but callers (plugins via raw invoke,
+/// synced/imported values) may hand over "True"/"1"/true/30.0. Parse those
+/// leniently and store one canonical form: save used `!= "false"` for some
+/// keys while startup load used `== "true"`, so "1" meant on now, off after
+/// restart.
+pub(crate) fn parse_bool_setting(value: &str) -> Option<bool> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" | "on" => Some(true),
+        "false" | "0" | "no" | "off" | "" => Some(false),
+        _ => None,
+    }
+}
+
+const BOOL_SETTING_KEYS: &[&str] = &[
+    "app.arrow_key_selection", "app.sequential_mode", "app.sound_enabled",
+    "app.sound_paste_enabled", "app.persistent", "app.capture_files",
+    "app.capture_rich_text", "app.rich_text_snapshot_preview", "app.silent_start",
+    "app.delete_after_paste", "app.privacy_protection", "app.edge_docking",
+    "app.follow_mouse", "app.light_mode_enabled", "app.hide_tray_icon",
+    "app.hide_dock_icon", "app.sync_auto_copy", "app.respect_concealed",
+    "app.deduplicate", "app.window_pinned", "app.use_win_v_shortcut",
+    "app.receive_beta_updates", "app.sensitive_mask_prefix_visible",
+    "app.sensitive_mask_suffix_visible", "app.sensitive_mask_email_domain",
+    "mqtt_enabled", "mqtt_ssl", "mqtt_notification_enabled", "mqtt_tls_insecure",
+    "file_transfer_auto_close", "file_transfer_auto_open", "file_transfer_auto_copy",
+];
+
+fn parse_u64_setting(value: &str) -> Option<u64> {
+    let value = value.trim();
+    value.parse::<u64>().ok().or_else(|| {
+        value
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .map(|v| v.round() as u64)
+    })
+}
+
 #[tauri::command]
 pub fn save_setting(
     app_handle: AppHandle,
     db_state: State<'_, DbState>,
     settings_state: State<'_, crate::app_state::SettingsState>,
     key: String,
-    value: String,
+    // Accept JSON bool/number too: a raw plugin invoke with `value: true`
+    // used to fail argument deserialization with no usable hint.
+    value: serde_json::Value,
 ) -> AppResult<()> {
+    let mut value = match &value {
+        serde_json::Value::String(text) => text.clone(),
+        serde_json::Value::Bool(flag) => flag.to_string(),
+        serde_json::Value::Number(number) => number.to_string(),
+        _ => {
+            return Err(AppError::Validation(format!(
+                "设置 {key} 的值类型不正确（需要字符串/布尔/数字）。"
+            )))
+        }
+    };
+    if BOOL_SETTING_KEYS.contains(&key.as_str()) {
+        let parsed = parse_bool_setting(&value).ok_or_else(|| {
+            AppError::Validation(format!("设置 {key} 需要 true/false，收到：{value}"))
+        })?;
+        value = parsed.to_string();
+    }
     match key.as_str() {
         "app.arrow_key_selection" => {
             settings_state
@@ -151,21 +208,23 @@ pub fn save_setting(
                 .store(value == "true", Ordering::Relaxed);
         }
         "app.sound_volume" => {
-            if let Some(v) = crate::database::sound_volume_from_setting(&value) {
-                if let Ok(mut guard) = settings_state.sound_volume.lock() {
-                    *guard = v;
-                }
+            let volume = crate::database::sound_volume_from_setting(&value).ok_or_else(|| {
+                AppError::Validation(format!("设置 {key} 需要数字，收到：{value}"))
+            })?;
+            value = volume.to_string();
+            if let Ok(mut guard) = settings_state.sound_volume.lock() {
+                *guard = volume;
             }
         }
         "app.persistent" => {
             settings_state
                 .persistent
-                .store(value != "false", Ordering::Relaxed);
+                .store(value == "true", Ordering::Relaxed);
         }
         "app.capture_files" => {
             settings_state
                 .capture_files
-                .store(value != "false", Ordering::Relaxed);
+                .store(value == "true", Ordering::Relaxed);
         }
         "app.capture_rich_text" => {
             settings_state
@@ -180,7 +239,7 @@ pub fn save_setting(
         "app.silent_start" => {
             settings_state
                 .silent_start
-                .store(value != "false", Ordering::Relaxed);
+                .store(value == "true", Ordering::Relaxed);
         }
         "app.delete_after_paste" => {
             settings_state
@@ -200,7 +259,7 @@ pub fn save_setting(
         "app.follow_mouse" => {
             settings_state
                 .follow_mouse
-                .store(value != "false", Ordering::Relaxed);
+                .store(value == "true", Ordering::Relaxed);
         }
         "app.light_mode_enabled" => {
             settings_state
@@ -208,11 +267,13 @@ pub fn save_setting(
                 .store(value == "true", Ordering::Relaxed);
         }
         "app.light_mode_idle_minutes" => {
-            if let Ok(mins) = value.parse::<u64>() {
-                settings_state
-                    .light_mode_idle_minutes
-                    .store(mins.clamp(1, 240), Ordering::Relaxed);
-            }
+            let mins = parse_u64_setting(&value)
+                .ok_or_else(|| AppError::Validation(format!("设置 {key} 需要数字，收到：{value}")))?
+                .clamp(1, 240);
+            value = mins.to_string();
+            settings_state
+                .light_mode_idle_minutes
+                .store(mins, Ordering::Relaxed);
         }
 
         "app.hide_tray_icon" => {
@@ -235,11 +296,13 @@ pub fn save_setting(
             }
         }
         "app.long_text_threshold_chars" => {
-            if let Ok(chars) = value.parse::<u64>() {
-                settings_state
-                    .long_text_threshold_chars
-                    .store(chars.clamp(1, 10_000_000), Ordering::Relaxed);
-            }
+            let chars = parse_u64_setting(&value)
+                .ok_or_else(|| AppError::Validation(format!("设置 {key} 需要数字，收到：{value}")))?
+                .clamp(1, 10_000_000);
+            value = chars.to_string();
+            settings_state
+                .long_text_threshold_chars
+                .store(chars, Ordering::Relaxed);
         }
         "app.sync_auto_copy" => {
             settings_state
@@ -249,7 +312,15 @@ pub fn save_setting(
         "app.respect_concealed" => {
             settings_state
                 .respect_concealed
-                .store(value != "false", Ordering::Relaxed);
+                .store(value == "true", Ordering::Relaxed);
+        }
+        "mqtt_port" => {
+            let port = parse_u64_setting(&value)
+                .filter(|port| (1..=65535).contains(port))
+                .ok_or_else(|| {
+                    AppError::Validation(format!("MQTT 端口需要 1-65535，收到：{value}"))
+                })?;
+            value = port.to_string();
         }
         _ => {}
     }
@@ -767,4 +838,28 @@ pub fn set_follow_mouse(
         .settings_repo
         .set("app.follow_mouse", &enabled.to_string())
         .map_err(AppError::from)
+}
+
+#[cfg(test)]
+mod bool_setting_tests {
+    use super::{parse_bool_setting, parse_u64_setting};
+
+    #[test]
+    fn bool_settings_accept_common_forms_and_reject_garbage() {
+        for value in ["true", "True", " TRUE ", "1", "yes", "on"] {
+            assert_eq!(parse_bool_setting(value), Some(true), "{value}");
+        }
+        for value in ["false", "False", "0", "no", "off", ""] {
+            assert_eq!(parse_bool_setting(value), Some(false), "{value}");
+        }
+        assert_eq!(parse_bool_setting("maybe"), None);
+    }
+
+    #[test]
+    fn numeric_settings_accept_float_strings() {
+        assert_eq!(parse_u64_setting("30"), Some(30));
+        assert_eq!(parse_u64_setting("30.0"), Some(30));
+        assert_eq!(parse_u64_setting("-1"), None);
+        assert_eq!(parse_u64_setting("soon"), None);
+    }
 }

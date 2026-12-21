@@ -100,7 +100,7 @@ fn read_plugin_info(path: &Path) -> Option<PluginInfo> {
     })
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn list_plugins(state: State<'_, AppDataDir>) -> AppResult<Vec<PluginInfo>> {
     let dir = ensure_plugins_dir(&state)?;
     let mut plugins = Vec::new();
@@ -129,7 +129,7 @@ fn resolve_plugin_path(dir: &Path, file_name: &str) -> AppResult<PathBuf> {
     Ok(dir.join(name))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn read_plugin(state: State<'_, AppDataDir>, file_name: String) -> AppResult<String> {
     let dir = ensure_plugins_dir(&state)?;
     let path = resolve_plugin_path(&dir, &file_name)?;
@@ -231,7 +231,7 @@ TieZ.registerPanel({
 /// Write example plugins when the folder has no `.js` files yet.
 /// Returns how many were written. Examples start disabled (the enabled list
 /// lives in settings and does not include them).
-#[tauri::command]
+#[tauri::command(async)]
 pub fn ensure_example_plugins(state: State<'_, AppDataDir>) -> AppResult<usize> {
     let dir = ensure_plugins_dir(&state)?;
     let has_plugin = std::fs::read_dir(&dir)?.flatten().any(|entry| {
@@ -319,6 +319,20 @@ pub fn set_plugin_capture_active(active: bool) {
 #[tauri::command]
 pub fn plugin_capture_respond(id: u64, action: String, text: Option<String>) {
     crate::services::clipboard::plugin_capture_respond(id, action, text);
+}
+
+/// Flip the onPaste gate for Rust-initiated pastes; the frontend calls this
+/// as a heartbeat while onPaste hooks are registered (see pipeline.rs).
+#[tauri::command]
+pub fn set_plugin_paste_active(active: bool) {
+    crate::services::clipboard::set_plugin_paste_active(active);
+}
+
+/// Frontend answer to a `plugin-paste-request` event. `text: None` (or no
+/// answer within 300 ms) pastes the original.
+#[tauri::command]
+pub fn plugin_paste_respond(id: u64, text: Option<String>) {
+    crate::services::clipboard::plugin_paste_respond(id, text);
 }
 
 #[cfg(test)]

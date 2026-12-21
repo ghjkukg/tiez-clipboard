@@ -3,7 +3,7 @@ use crate::error::{AppError, AppResult};
 use crate::global_state::HOTKEY_STRING;
 use std::collections::HashSet;
 use std::sync::atomic::Ordering;
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut};
 
 const QUICK_PASTE_KEYS: [&str; 10] = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0"];
@@ -52,7 +52,16 @@ fn parse_shortcut(hotkey: &str) -> Option<Shortcut> {
         return None;
     }
 
-    hotkey.replace("Win", "Super").parse::<Shortcut>().ok()
+    // Token-wise so "win+c" works and a key name containing "Win" is untouched.
+    let normalized = hotkey
+        .split('+')
+        .map(|part| match part.trim().to_ascii_lowercase().as_str() {
+            "win" | "command" | "cmd" | "meta" => "Super".to_string(),
+            _ => part.trim().to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join("+");
+    normalized.parse::<Shortcut>().ok()
 }
 
 pub fn normalize_quick_paste_modifier(modifier: &str) -> String {
@@ -99,12 +108,18 @@ fn register_unique_shortcut(
         AppError::Validation(format!("快捷键格式不正确，请重新设置。\n当前：{hotkey}"))
     })?;
     let key = format!("{shortcut:?}");
-    if registered.insert(key) {
-        app_handle
-            .global_shortcut()
-            .register(shortcut)
-            .map_err(|e| AppError::Internal(format!("快捷键设置失败，请换一组按键。\n当前：{hotkey}\n详情：{e}")))?;
+    if !registered.insert(key) {
+        // Same combo bound to two roles (aliases like Alt+C vs Option+C slip
+        // past the frontend's string compare): only the first role would
+        // ever fire. Surface it instead of silently shadowing.
+        return Err(AppError::Validation(format!(
+            "快捷键 {hotkey} 与另一个功能重复，请换一组按键。"
+        )));
     }
+    app_handle
+        .global_shortcut()
+        .register(shortcut)
+        .map_err(|e| AppError::Internal(format!("快捷键设置失败，请换一组按键。\n当前：{hotkey}\n详情：{e}")))?;
     Ok(())
 }
 
@@ -112,11 +127,11 @@ pub fn sync_registered_hotkeys(app_handle: &AppHandle) -> AppResult<()> {
     let _ = app_handle.global_shortcut().unregister_all();
 
     let settings = app_handle.state::<SettingsState>();
-    let main_hotkey = settings.main_hotkey.lock().unwrap().clone();
-    let sequential_hotkey = settings.sequential_paste_hotkey.lock().unwrap().clone();
-    let plain_hotkey = settings.plain_paste_hotkey.lock().unwrap().clone();
-    let search_hotkey = settings.search_hotkey.lock().unwrap().clone();
-    let quick_paste_modifier = settings.quick_paste_modifier.lock().unwrap().clone();
+    let main_hotkey = settings.main_hotkey.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
+    let sequential_hotkey = settings.sequential_paste_hotkey.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
+    let plain_hotkey = settings.plain_paste_hotkey.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
+    let search_hotkey = settings.search_hotkey.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
+    let quick_paste_modifier = settings.quick_paste_modifier.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
     let sequential_mode = settings.sequential_mode.load(Ordering::Relaxed);
     let mut registered = HashSet::new();
     // Register every shortcut even if one fails (e.g. taken by another app):
@@ -154,11 +169,18 @@ pub fn sync_registered_hotkeys(app_handle: &AppHandle) -> AppResult<()> {
     }
 
     // Plugin global hotkeys (TieZ.registerHotkey with { global: true }).
-    let plugin_hotkeys = crate::app::commands::PLUGIN_HOTKEYS.lock().unwrap().clone();
+    let plugin_hotkeys = crate::app::commands::PLUGIN_HOTKEYS.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
     for (_key, combo) in &plugin_hotkeys {
         register(combo);
     }
 
+    if let Some(err) = &first_error {
+        // Startup, wake and background re-registration have no caller to
+        // toast the error; without this the hotkey just silently does
+        // nothing. Command callers also get the Err (frontend: listen for
+        // this only for background failures, or dedupe the toast).
+        let _ = app_handle.emit("hotkey-register-failed", err.to_string());
+    }
     first_error.map_or(Ok(()), Err)
 }
 
@@ -176,12 +198,12 @@ pub fn sync_registered_hotkeys_on_main_thread(app_handle: &AppHandle) {
 #[tauri::command]
 pub fn register_hotkey(app_handle: AppHandle, hotkey: String) -> AppResult<()> {
     {
-        let mut guard = HOTKEY_STRING.lock().unwrap();
+        let mut guard = HOTKEY_STRING.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         *guard = hotkey.clone();
     }
 
     if let Some(settings) = app_handle.try_state::<SettingsState>() {
-        let mut guard = settings.main_hotkey.lock().unwrap();
+        let mut guard = settings.main_hotkey.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         *guard = hotkey.clone();
     }
 
@@ -236,10 +258,29 @@ pub fn test_hotkey_available(app_handle: AppHandle, hotkey: String) -> AppResult
         ));
     }
 
-    let normalized = hotkey.replace("Win", "Super");
-    let shortcut = normalized
-        .parse::<Shortcut>()
-        .map_err(|_| AppError::Validation("请重新设置快捷键组合。".to_string()))?;
+    let shortcut = parse_shortcut(&hotkey)
+        .ok_or_else(|| AppError::Validation("请重新设置快捷键组合。".to_string()))?;
+
+    // Re-selecting a combo TieZ itself already holds is not "occupied by
+    // another program" — and probing it by register/unregister would drop
+    // the live registration.
+    if let Some(settings) = app_handle.try_state::<SettingsState>() {
+        let own = [
+            settings.main_hotkey.lock().unwrap_or_else(|p| p.into_inner()).clone(),
+            settings.sequential_paste_hotkey.lock().unwrap_or_else(|p| p.into_inner()).clone(),
+            settings.plain_paste_hotkey.lock().unwrap_or_else(|p| p.into_inner()).clone(),
+            settings.search_hotkey.lock().unwrap_or_else(|p| p.into_inner()).clone(),
+        ];
+        if own.iter().any(|own| parse_shortcut(own).as_ref() == Some(&shortcut)) {
+            return Ok(true);
+        }
+        let modifier = settings.quick_paste_modifier.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        if (0..QUICK_PASTE_KEYS.len())
+            .any(|i| quick_paste_shortcut(&modifier, i).as_ref() == Some(&shortcut))
+        {
+            return Ok(true);
+        }
+    }
 
     match app_handle.global_shortcut().register(shortcut.clone()) {
         Ok(_) => {
@@ -278,6 +319,13 @@ mod tests {
         assert!(is_win_v_hotkey("Super + v"));
         assert!(!is_win_v_hotkey("Ctrl+Win+V"));
         assert!(!is_win_v_hotkey("Win+C"));
+    }
+
+    #[test]
+    fn win_modifier_is_case_insensitive() {
+        assert!(super::parse_shortcut("win+c").is_some());
+        assert!(super::parse_shortcut("Command+Shift+V").is_some());
+        assert!(super::parse_shortcut("Alt+C").is_some());
     }
 
     #[test]
