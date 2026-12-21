@@ -2232,6 +2232,11 @@ pub fn handle_global_shortcut(
             }
         }
 
+        if let Some(key) = crate::app::commands::plugin_hotkey_key(shortcut) {
+            let _ = app.emit("plugin-hotkey", key);
+            return;
+        }
+
         let quick_paste_modifier = settings.quick_paste_modifier.lock().unwrap().clone();
         if let Some(index) =
             crate::app::commands::quick_paste_index_from_shortcut(&quick_paste_modifier, shortcut)
