@@ -60,6 +60,17 @@ describe("buildSmsForwarderConfig", () => {
         });
     });
 
+    it("falls back per scheme instead of always 8883 for a bad port", () => {
+        const lan = JSON.parse(buildSmsForwarderConfig({
+            server: "192.168.1.20", port: "junk", topic: "tiez/x", ssl: false,
+        }));
+        expect(JSON.parse(lan.sender_list[0].jsonSetting).port).toBe(1883);
+        const tls = JSON.parse(buildSmsForwarderConfig({
+            server: "broker.example.com", port: "99999", topic: "tiez/x", ssl: true,
+        }));
+        expect(JSON.parse(tls.sender_list[0].jsonSetting).port).toBe(8883);
+    });
+
     it("uses tcp when ssl is off", () => {
         const parsed = JSON.parse(
             buildSmsForwarderConfig({

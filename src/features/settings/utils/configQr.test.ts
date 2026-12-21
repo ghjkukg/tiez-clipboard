@@ -57,6 +57,21 @@ describe("Settings configQr utility", () => {
     expect(isMqttConfigQrReady(notReady)).toBe(false);
   });
 
+  it("is not ready with an invalid port", () => {
+    for (const port of ["", "abc", "0", "99999", "88.83"]) {
+      const payload = buildMqttConfigQrPayload({
+        server: "broker.example.com",
+        port,
+        protocol: "mqtt://",
+        wsPath: "",
+        username: "",
+        password: "",
+        topic: "tiez/x",
+      });
+      expect(isMqttConfigQrReady(payload)).toBe(false);
+    }
+  });
+
   it("builds valid WebDAV QR payload", () => {
     const payload = buildWebdavConfigQrPayload({
       url: "https://dav.jianguoyun.com/dav/",

@@ -41,7 +41,12 @@ export function buildSmsForwarderConfig(cfg: SmsForwarderMqttConfig): string {
         jsonSetting: JSON.stringify({
             method: "MQTT",
             address: cfg.server.trim(),
-            port: Number.parseInt(cfg.port, 10) || 8883,
+            // An invalid port used to silently become 8883, which is
+            // wrong for a plain-TCP LAN broker; fall back per scheme.
+            port: (() => {
+                const parsed = /^\d+$/.test(cfg.port.trim()) ? Number(cfg.port.trim()) : NaN;
+                return parsed >= 1 && parsed <= 65535 ? parsed : cfg.ssl ? 8883 : 1883;
+            })(),
             msgTemplate: "",
             secret: "",
             response: "",
