@@ -7,6 +7,7 @@ import PaneDivider from "../../../../shared/components/PaneDivider";
 import ExpandableSearch from "../../../../shared/components/ExpandableSearch";
 import { usePaneWidth } from "../../../../shared/hooks/usePaneWidth";
 import { parseRules, serializeRules, type EditableRule } from "../../utils/cleanupRules";
+import { reportSettingError } from "../../utils/settingError";
 
 interface AdvancedSettingsGroupProps {
     t: (key: string) => string;
@@ -148,9 +149,19 @@ const AdvancedSettingsGroup = ({
         return () => observer.disconnect();
     }, []);
 
+    // Rules persist per keystroke; serialize the invokes so an older
+    // snapshot can't land after (and overwrite) a newer one.
+    const persistQueue = useRef<Promise<void>>(Promise.resolve());
+    const persistInvoke = (command: string, args: Record<string, unknown>) => {
+        const run = () => invoke(command, args).then(() => undefined);
+        persistQueue.current = persistQueue.current.then(run, run).catch((error) => {
+            reportSettingError(t, error);
+        });
+    };
+
     const persistAppPolicies = (nextPolicies: AppCleanupPolicy[]) => {
         setAppCleanupPolicies(nextPolicies);
-        invoke("set_app_cleanup_policies", { policies: JSON.stringify(nextPolicies) }).catch(console.error);
+        persistInvoke("set_app_cleanup_policies", { policies: JSON.stringify(nextPolicies) });
     };
 
     const handleDeleteTarget = (event: React.MouseEvent, target: SourceTarget) => {
@@ -173,7 +184,7 @@ const AdvancedSettingsGroup = ({
 
         if (target.kind === "global") {
             setCleanupRules(serialized);
-            invoke("set_cleanup_rules", { rules: serialized }).catch(console.error);
+            persistInvoke("set_cleanup_rules", { rules: serialized });
             return;
         }
 
@@ -234,7 +245,7 @@ const AdvancedSettingsGroup = ({
 
     const addRule = () => {
         if (!selectedTarget) return;
-        const nextRules = [...draftRules, { match: "", replace: "", action: undefined }];
+        const nextRules = [...draftRules, { match: "", replace: "", action: "clean" as const }];
         setDraftRules(nextRules);
         persistRulesForTarget(selectedTarget, nextRules);
         setExpandedRuleIndex(nextRules.length - 1);
@@ -290,6 +301,11 @@ const AdvancedSettingsGroup = ({
                             if (searchResults.length > 0) handleAddApp(searchResults[0]);
                         }}
                     >
+                        {searchText.trim() && searchResults.length === 0 && (
+                            <div className="advanced-search-results">
+                                <div className="advanced-search-result-item">{t("no_matching_apps")}</div>
+                            </div>
+                        )}
                         {searchResults.length > 0 && (
                             <div className="advanced-search-results">
                                 {searchResults.map((app) => (
@@ -313,11 +329,18 @@ const AdvancedSettingsGroup = ({
 
                     <div className="advanced-target-list">
                         {filteredTargets.map((target) => (
-                            <button
+                            <div
                                 key={target.id}
-                                type="button"
+                                role="button"
+                                tabIndex={0}
                                 className={`advanced-target-item ${selectedTarget?.id === target.id ? "active" : ""}`}
                                 onClick={() => setSelectedSourceId(target.id)}
+                                onKeyDown={(event) => {
+                                    if (event.key === "Enter" || event.key === " ") {
+                                        event.preventDefault();
+                                        setSelectedSourceId(target.id);
+                                    }
+                                }}
                             >
                                     <span className="advanced-target-meta">
                                         <span className="advanced-target-name">{target.label}</span>
@@ -340,7 +363,7 @@ const AdvancedSettingsGroup = ({
                                         <Trash2 size={14} />
                                     </button>
                                 )}
-                            </button>
+                            </div>
                         ))}
                     </div>
                 </aside>

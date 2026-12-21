@@ -25,6 +25,7 @@ import {
 } from "../../../../shared/lib/themePackages";
 import { formatError } from "../../../../shared/lib/errorMessage";
 import { SettingRange, SettingSwitch } from "../SettingControls";
+import { reportSettingError } from "../../utils/settingError";
 
 interface LabelWithHintProps {
     label: string;
@@ -139,11 +140,15 @@ const AppearanceSettingsGroup = ({
             .then(items => {
                 if (!disposed) setInstalledThemes(items);
             })
-            .catch(error => console.error("Failed to list installed themes:", error));
+            .catch(error => {
+                // An empty list here also means "no themes installed", so
+                // a failed read has to say so.
+                if (!disposed) reportSettingError(t, error, "settings_load_failed");
+            });
         return () => {
             disposed = true;
         };
-    }, []);
+    }, [t]);
 
     const uninstallTheme = async (item: InstalledThemeDefinition) => {
         try {
@@ -193,7 +198,13 @@ const AppearanceSettingsGroup = ({
                         );
                         return null;
                     }
-                } catch (e) { console.warn(e); }
+                } catch (e) {
+                    // The size guard is the only thing keeping a huge
+                    // image out of the background; if it can't run, don't
+                    // accept the file blind.
+                    reportSettingError(t, e, "open_failed");
+                    return null;
+                }
 
                 return path;
             }, "settings:choose-background");
@@ -202,7 +213,7 @@ const AppearanceSettingsGroup = ({
                 saveAppSetting('custom_background', selected);
             }
         } catch (err) {
-            console.error(err);
+            reportSettingError(t, err, "open_failed");
         }
     };
 

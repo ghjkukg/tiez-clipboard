@@ -1,3 +1,4 @@
+import { useState } from "react";
 import { ChevronDown, ChevronRight, Edit2, RotateCcw, Trash2 } from "lucide-react";
 import { getAiProvider } from "../../aiProviders";
 import type { AiProfile, AiProfileStatusMap, EditableAiProfile } from "../../types";
@@ -46,7 +47,10 @@ const AiSettingsGroup = ({
     setAiAssignedProfileTranslate,
     aiTargetLang,
     setAiTargetLang
-}: AiSettingsGroupProps) => (
+}: AiSettingsGroupProps) => {
+    // Deleting a profile drops its API key with it: second click confirms.
+    const [armedDeleteId, setArmedDeleteId] = useState<string | null>(null);
+    return (
     <div className={`settings-group ${collapsed ? 'collapsed' : ''}`}>
         <button type="button" className="group-header" aria-expanded={!collapsed} onClick={onToggle}>
             <h3>{t('ai_settings')}</h3>
@@ -82,6 +86,9 @@ const AiSettingsGroup = ({
                         </div>
 
                         <div className="ai-profile-list">
+                            {aiProfiles.length === 0 && (
+                                <div className="settings-notice"><span>{t('add_profile_first')}</span></div>
+                            )}
                             {aiProfiles.map(profile => {
                                 const profileStatus = profileStatuses[profile.id];
                                 const statusTone = profileStatus === 'success' ? 'is-connected'
@@ -102,7 +109,22 @@ const AiSettingsGroup = ({
                                                 <RotateCcw size={13} className={profileStatus === 'loading' ? 'animate-spin' : ''} />
                                             </button>
                                             <button type="button" className="btn-icon" onClick={() => setEditingProfile(profile)}><Edit2 size={13} /></button>
-                                            <button type="button" className="btn-icon is-danger" onClick={() => handleDeleteProfile(profile.id)}><Trash2 size={13} /></button>
+                                            <button
+                                                type="button"
+                                                className="btn-icon is-danger"
+                                                title={armedDeleteId === profile.id ? t('e2e_confirm_again') : t('ai_delete_profile')}
+                                                aria-label={armedDeleteId === profile.id ? t('e2e_confirm_again') : t('ai_delete_profile')}
+                                                onClick={() => {
+                                                    if (armedDeleteId === profile.id) {
+                                                        setArmedDeleteId(null);
+                                                        handleDeleteProfile(profile.id);
+                                                    } else {
+                                                        setArmedDeleteId(profile.id);
+                                                    }
+                                                }}
+                                            >
+                                                {armedDeleteId === profile.id ? t('e2e_confirm_again') : <Trash2 size={13} />}
+                                            </button>
                                         </div>
                                     </div>
                                 );
@@ -179,6 +201,7 @@ const AiSettingsGroup = ({
             </div>
         )}
     </div>
-);
+    );
+};
 
 export default AiSettingsGroup;

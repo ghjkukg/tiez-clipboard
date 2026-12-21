@@ -9,6 +9,7 @@ import { getHotkeyDisplayTokens } from "../../../../shared/lib/hotkeyDisplay";
 import { hotkeyKeyFromEvent } from "../../../../shared/lib/hotkeyKey";
 import { isMacPlatform, isWindowsPlatform } from "../../../../shared/lib/platform";
 import type { QuickPasteModifier } from "../../../app/types";
+import { reportSettingError, runSettingInvoke } from "../../utils/settingError";
 
 interface LabelWithHintProps {
     label: string;
@@ -530,7 +531,7 @@ const ClipboardSettingsGroup = (props: ClipboardSettingsGroupProps) => {
                                                         invoke("set_theme", {
                                                             theme: props.theme,
                                                             colorMode: props.colorMode,
-                                                            showAppBorder: props.appSettings["app.show_app_border"] !== "false"
+                                                            showAppBorder: props.appSettings["app.show_app_border"] === "true"
                                                         }).catch(console.error);
                                                     }, 2500);
                                                 } else {
@@ -538,7 +539,7 @@ const ClipboardSettingsGroup = (props: ClipboardSettingsGroupProps) => {
                                                 }
                                             }
                                         } catch (err) {
-                                            console.error("Failed to configure Win+V shortcut:", err);
+                                            reportSettingError(props.t, err, "settings_apply_failed");
                                             props.setRegistryWinVEnabled(previousEnabled);
                                             await invoke("trigger_registry_win_v_optimization", {
                                                 enable: previousEnabled
@@ -627,8 +628,9 @@ const ClipboardSettingsGroup = (props: ClipboardSettingsGroupProps) => {
                             value={props.quickPasteModifier}
                             onChange={(e) => {
                                 const value = e.target.value as QuickPasteModifier;
+                                const previous = props.quickPasteModifier;
                                 props.setQuickPasteModifier(value);
-                                invoke("set_quick_paste_modifier", { modifier: value }).catch(console.error);
+                                runSettingInvoke(props.t, invoke("set_quick_paste_modifier", { modifier: value }), () => props.setQuickPasteModifier(previous), "settings_apply_failed");
                             }}
                         >
                             {visibleQuickPasteOptions.map((option) => (
@@ -735,12 +737,14 @@ const ClipboardSettingsGroup = (props: ClipboardSettingsGroupProps) => {
                                                 }
                                             }
                                         } catch (err) {
-                                            console.error("Failed to check admin status:", err);
+                                            reportSettingError(props.t, err, "settings_apply_failed");
+                                            return;
                                         }
                                     }
 
+                                    const previousMethod = props.pasteMethod;
                                     props.setPasteMethod(val);
-                                    invoke("save_setting", { key: 'app.paste_method', value: val }).catch(console.error);
+                                    runSettingInvoke(props.t, invoke("save_setting", { key: 'app.paste_method', value: val }), () => props.setPasteMethod(previousMethod));
                                 }}
                             >
                                 <option value="auto">{props.t('paste_method_auto')}</option>
@@ -808,7 +812,7 @@ const ClipboardSettingsGroup = (props: ClipboardSettingsGroupProps) => {
                                 onChange={(e) => {
                                     const val = e.target.checked;
                                     props.setSequentialModeState(val);
-                                    invoke('set_sequential_mode', { enabled: val }).catch(console.error);
+                                    runSettingInvoke(props.t, invoke('set_sequential_mode', { enabled: val }), () => props.setSequentialModeState(!val), "settings_apply_failed");
                                     if (val) {
                                         if (props.checkHotkeyConflict(props.sequentialHotkey, 'sequential')) {
                                             props.updateSequentialHotkey("");
@@ -872,7 +876,7 @@ const ClipboardSettingsGroup = (props: ClipboardSettingsGroupProps) => {
                                 onChange={(e) => {
                                     const val = e.target.checked;
                                     props.setPrivacyProtection(val);
-                                    invoke('set_privacy_protection', { enabled: val }).catch(console.error);
+                                    runSettingInvoke(props.t, invoke('set_privacy_protection', { enabled: val }), () => props.setPrivacyProtection(!val), "settings_apply_failed");
                                 }}
                             />
                             <div className="toggle"><div className="left" /><div className="right" /></div>
@@ -893,10 +897,10 @@ const ClipboardSettingsGroup = (props: ClipboardSettingsGroupProps) => {
                                 onChange={(e) => {
                                     const val = e.target.checked;
                                     setRespectConcealed(val);
-                                    invoke('save_setting', {
+                                    runSettingInvoke(props.t, invoke('save_setting', {
                                         key: 'app.respect_concealed',
                                         value: String(val)
-                                    }).catch(console.error);
+                                    }), () => setRespectConcealed(!val));
                                 }}
                             />
                             <div className="toggle"><div className="left" /><div className="right" /></div>
@@ -940,7 +944,7 @@ const ClipboardSettingsGroup = (props: ClipboardSettingsGroupProps) => {
                                                         ? [...props.privacyProtectionKinds, opt.id]
                                                         : props.privacyProtectionKinds.filter(t => t !== opt.id);
                                                     props.setPrivacyProtectionKinds(next);
-                                                    invoke('set_privacy_protection_kinds', { kinds: next }).catch(console.error);
+                                                    runSettingInvoke(props.t, invoke('set_privacy_protection_kinds', { kinds: next }), () => props.setPrivacyProtectionKinds(props.privacyProtectionKinds), "settings_apply_failed");
                                                 }}
                                             />
                                             <span>{opt.label}</span>
@@ -975,7 +979,7 @@ const ClipboardSettingsGroup = (props: ClipboardSettingsGroupProps) => {
                                 onChange={(e) => {
                                     const val = e.target.value;
                                     props.setPrivacyProtectionCustomRules(val);
-                                    invoke('set_privacy_protection_custom_rules', { rules: val }).catch(console.error);
+                                    runSettingInvoke(props.t, invoke('set_privacy_protection_custom_rules', { rules: val }), undefined, "settings_apply_failed");
                                 }}
                             />
                         )}
@@ -1006,7 +1010,7 @@ const ClipboardSettingsGroup = (props: ClipboardSettingsGroupProps) => {
                                         onChange={(e) => {
                                             const val = Math.min(20, Math.max(0, parseInt(e.target.value) || 0));
                                             props.setSensitiveMaskPrefixVisible(val);
-                                            invoke('save_setting', { key: 'app.sensitive_mask_prefix_visible', value: val.toString() }).catch(console.error);
+                                            runSettingInvoke(props.t, invoke('save_setting', { key: 'app.sensitive_mask_prefix_visible', value: val.toString() }));
                                         }}
                                     />
                                 </div>
@@ -1021,7 +1025,7 @@ const ClipboardSettingsGroup = (props: ClipboardSettingsGroupProps) => {
                                         onChange={(e) => {
                                             const val = Math.min(20, Math.max(0, parseInt(e.target.value) || 0));
                                             props.setSensitiveMaskSuffixVisible(val);
-                                            invoke('save_setting', { key: 'app.sensitive_mask_suffix_visible', value: val.toString() }).catch(console.error);
+                                            runSettingInvoke(props.t, invoke('save_setting', { key: 'app.sensitive_mask_suffix_visible', value: val.toString() }));
                                         }}
                                     />
                                 </div>
@@ -1038,7 +1042,7 @@ const ClipboardSettingsGroup = (props: ClipboardSettingsGroupProps) => {
                                             checked={props.sensitiveMaskEmailDomain}
                                             onChange={(e) => {
                                                 props.setSensitiveMaskEmailDomain(e.target.checked);
-                                                invoke('save_setting', { key: 'app.sensitive_mask_email_domain', value: e.target.checked.toString() }).catch(console.error);
+                                                runSettingInvoke(props.t, invoke('save_setting', { key: 'app.sensitive_mask_email_domain', value: e.target.checked.toString() }), () => props.setSensitiveMaskEmailDomain(!e.target.checked));
                                             }}
                                         />
                                         <div className="toggle"><div className="left" /><div className="right" /></div>
