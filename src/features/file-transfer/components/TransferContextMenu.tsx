@@ -18,6 +18,23 @@ import type { FileTransferContextMenu, FileTransferMessage } from "../types";
 import { copyPrivateText, isLocalTransferPath, resolveShareableDownloadUrl } from "../utils/transferHelpers";
 import { withNativeDialog } from "../../../shared/lib/focus";
 import { isMacPlatform } from "../../../shared/lib/platform";
+import {
+    applyCopyPlugins,
+    applyPastePlugins,
+    hasCopyHooks,
+    hasPasteHooks
+} from "../../plugins/pluginEngine";
+
+/**
+ * Plugin transforms for this menu's direct text copy/paste paths, run exactly
+ * once in the frontend (the backend does not re-run hooks for these invokes).
+ * Image/video copies are non-text and private download links must neither be
+ * rewritten nor exposed to plugins, so those paths stay untransformed.
+ */
+const copyPluginText = async (text: string) =>
+    hasCopyHooks() ? applyCopyPlugins(text, { id: 0, contentType: "text" }) : text;
+const pastePluginText = async (text: string) =>
+    hasPasteHooks() ? applyPastePlugins(text, { id: 0, contentType: "text" }) : text;
 
 interface TransferContextMenuProps {
     contextMenu: FileTransferContextMenu | null;
@@ -446,7 +463,9 @@ export const TransferContextMenu = ({
                                     const selected = contextMenu;
                                     onClose();
                                     if (selected.content)
-                                        await navigator.clipboard.writeText(selected.content);
+                                        await navigator.clipboard.writeText(
+                                            await copyPluginText(selected.content)
+                                        );
                                 }}
                             >
                                 <Copy size={16} />
@@ -460,16 +479,19 @@ export const TransferContextMenu = ({
                                     const selected = contextMenu;
                                     onClose();
                                     if (selected.content) {
+                                        // Transform once; the fallback writes the same
+                                        // transformed text, never re-transforms.
+                                        const pasteContent = await pastePluginText(selected.content);
                                         try {
                                             await invoke("copy_to_clipboard", {
-                                                content: selected.content,
+                                                content: pasteContent,
                                                 contentType: "text",
                                                 paste: true,
                                                 id: 0,
                                                 deleteAfterUse: false,
                                             });
                                         } catch (e) {
-                                            await navigator.clipboard.writeText(selected.content);
+                                            await navigator.clipboard.writeText(pasteContent);
                                         }
                                     }
                                 }}
