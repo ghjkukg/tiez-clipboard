@@ -9,6 +9,7 @@ import {
     isWebdavConfigQrReady,
 } from "../../utils/configQr";
 import { syncErrorText } from "../../../../shared/lib/syncError";
+import { runSettingInvoke } from "../../utils/settingError";
 import E2eKeyPanel from "./E2eKeyPanel";
 
 export interface CloudSyncStatusPayload {
@@ -101,13 +102,15 @@ const CloudSyncSettingsGroup = ({
     e2eKey,
     saveE2eKey
 }: CloudSyncSettingsGroupProps) => {
+    // Digits only: parseInt("12abc") is 12 and parseInt("3.9") is 3, both
+    // silently different from what was typed.
     const normalizeInterval = (raw: string) => {
-        const parsed = Number.parseInt(raw, 10);
+        const parsed = /^\d+$/.test(raw.trim()) ? Number(raw.trim()) : NaN;
         if (!Number.isFinite(parsed)) return "120";
         return String(Math.min(3600, Math.max(5, parsed)));
     };
     const normalizeSnapshotIntervalMin = (raw: string) => {
-        const parsed = Number.parseInt(raw, 10);
+        const parsed = /^\d+$/.test(raw.trim()) ? Number(raw.trim()) : NaN;
         if (!Number.isFinite(parsed)) return "720";
         return String(Math.min(1440, Math.max(5, parsed)));
     };
@@ -141,11 +144,11 @@ const CloudSyncSettingsGroup = ({
                             type="button"
                             className="settings-action-button settings-action-button--small"
                             onClick={() => {
-                                invoke("open_content", {
+                                runSettingInvoke(t, invoke("open_content", {
                                     id: 0,
                                     content: "https://my.feishu.cn/docx/J8LEdTamioQ4aOxBnVYcgnGlnmd?from=from_copylink",
                                     contentType: "url"
-                                });
+                                }), undefined, "open_failed");
                             }}
                         >
                             {t("view_tutorial")}
@@ -201,6 +204,7 @@ const CloudSyncSettingsGroup = ({
                                     saveCloudSync("cloud_sync_interval_sec", next);
                                 }}
                                 placeholder="120"
+                                inputMode="numeric"
                             />
                         </div>
                     )}
@@ -222,6 +226,7 @@ const CloudSyncSettingsGroup = ({
                                     saveCloudSync("cloud_sync_snapshot_interval_min", next);
                                 }}
                                 placeholder="720"
+                                inputMode="numeric"
                             />
                         </div>
                     )}
@@ -236,7 +241,11 @@ const CloudSyncSettingsGroup = ({
                             className="search-input settings-field"
                             value={cloudSyncWebdavUrl}
                             onChange={(e) => setCloudSyncWebdavUrl(e.target.value)}
-                            onBlur={() => saveCloudSync("cloud_sync_webdav_url", cloudSyncWebdavUrl.trim())}
+                            onBlur={() => {
+                                const next = cloudSyncWebdavUrl.trim();
+                                setCloudSyncWebdavUrl(next);
+                                saveCloudSync("cloud_sync_webdav_url", next);
+                            }}
                             placeholder="https://dav.example.com/remote.php/dav/files/user"
                         />
                     </div>
@@ -249,7 +258,11 @@ const CloudSyncSettingsGroup = ({
                             className="search-input settings-field"
                             value={cloudSyncWebdavUsername}
                             onChange={(e) => setCloudSyncWebdavUsername(e.target.value)}
-                            onBlur={() => saveCloudSync("cloud_sync_webdav_username", cloudSyncWebdavUsername.trim())}
+                            onBlur={() => {
+                                const next = cloudSyncWebdavUsername.trim();
+                                setCloudSyncWebdavUsername(next);
+                                saveCloudSync("cloud_sync_webdav_username", next);
+                            }}
                         />
                     </div>
 
@@ -279,7 +292,14 @@ const CloudSyncSettingsGroup = ({
                             className="search-input settings-field"
                             value={cloudSyncWebdavBasePath}
                             onChange={(e) => setCloudSyncWebdavBasePath(e.target.value)}
-                            onBlur={() => saveCloudSync("cloud_sync_webdav_base_path", cloudSyncWebdavBasePath.trim() || "tiez-sync")}
+                            onBlur={() => {
+                                // Saved value and shown value diverged here:
+                                // empty saved "tiez-sync" but the field (and
+                                // QR) kept showing empty.
+                                const next = cloudSyncWebdavBasePath.trim() || "tiez-sync";
+                                setCloudSyncWebdavBasePath(next);
+                                saveCloudSync("cloud_sync_webdav_base_path", next);
+                            }}
                             placeholder="tiez-sync"
                         />
                     </div>
