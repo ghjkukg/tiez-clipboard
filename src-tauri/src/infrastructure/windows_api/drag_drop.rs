@@ -432,7 +432,10 @@ impl IDropTarget_Impl for EmojiDropTarget_Impl {
         _pt: &POINTL,
         pdwEffect: *mut DROPEFFECT,
     ) -> windows::core::Result<()> {
-        let data_obj = pDataObj.as_ref().expect("Received null IDataObject");
+        // Null from COM must not panic across the FFI boundary (that aborts).
+        let Some(data_obj) = pDataObj.as_ref() else {
+            return Ok(());
+        };
         let cf_file_descriptor = unsafe { RegisterClipboardFormatW(CFSTR_FILEDESCRIPTORW) };
         let cf_inet_url_w = unsafe { RegisterClipboardFormatW(CFSTR_INETURLW) };
         let cf_inet_url_a = unsafe { RegisterClipboardFormatW(CFSTR_INETURLA) };
@@ -513,7 +516,10 @@ impl IDropTarget_Impl for EmojiDropTarget_Impl {
             return Ok(());
         }
 
-        let data_obj = pDataObj.as_ref().expect("Received null IDataObject");
+        // Null from COM must not panic across the FFI boundary (that aborts).
+        let Some(data_obj) = pDataObj.as_ref() else {
+            return Ok(());
+        };
 
         if let Some((paths, hdrop)) = unsafe { EmojiDropTarget::iterate_file_paths(data_obj) } {
             let paths: Vec<String> = paths
