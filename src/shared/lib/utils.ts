@@ -18,11 +18,49 @@ const DEFAULT_MASK_OPTIONS: MaskOptions = {
 
 const MIN_MASKED_CHARS = 2;
 
+const headCodePoints = (value: string, count: number): string => {
+  let end = 0;
+  let seen = 0;
+  while (end < value.length && seen < count) {
+    const code = value.charCodeAt(end);
+    end += code >= 0xd800 && code <= 0xdbff && end + 1 < value.length ? 2 : 1;
+    seen += 1;
+  }
+  return value.slice(0, end);
+};
+
+const tailCodePoints = (value: string, count: number): string => {
+  let start = value.length;
+  let seen = 0;
+  while (start > 0 && seen < count) {
+    start -= 1;
+    const code = value.charCodeAt(start);
+    // Step over the high half of a surrogate pair as one code point.
+    if (code >= 0xdc00 && code <= 0xdfff && start > 0) {
+      const high = value.charCodeAt(start - 1);
+      if (high >= 0xd800 && high <= 0xdbff) start -= 1;
+    }
+    seen += 1;
+  }
+  return value.slice(start);
+};
+
 const maskMiddleChars = (
   value: string,
   prefixVisibleCount: number,
   suffixVisibleCount: number
 ) => {
+  // Long values (a sensitive entry can be megabytes) only ever show their
+  // head and tail; Array.from(value) built a per-character array of the
+  // whole string just to slice both ends. Past this length there are
+  // certainly enough code points for the requested prefix/suffix plus the
+  // minimum masked run, so the proportional branch below cannot apply.
+  if (value.length > 2 * (prefixVisibleCount + suffixVisibleCount + MIN_MASKED_CHARS)) {
+    return `${headCodePoints(value, prefixVisibleCount)}${SENSITIVE_MASK}${tailCodePoints(
+      value,
+      suffixVisibleCount
+    )}`;
+  }
   const chars = Array.from(value);
   if (chars.length <= MIN_MASKED_CHARS) {
     return SENSITIVE_MASK;

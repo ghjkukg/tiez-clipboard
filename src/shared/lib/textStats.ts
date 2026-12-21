@@ -22,8 +22,17 @@ const getSegmenter = (): WordSegmenter | null => {
  */
 export const getTextStats = (text: string): TextStats => {
   if (!text) return { characters: 0, words: 0, lines: 0 };
-  const characters = Array.from(text).length;
-  const lines = text.split(/\r\n|\r|\n/).length;
+  // One pass, no per-character array / line array: the detail pane can
+  // hold a multi-megabyte entry, and Array.from + split allocated two
+  // full-size collections just to count them.
+  let characters = 0;
+  let lines = 1;
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (code < 0xdc00 || code > 0xdfff) characters += 1; // not a low surrogate
+    if (code === 0x0a) lines += 1;
+    else if (code === 0x0d && text.charCodeAt(i + 1) !== 0x0a) lines += 1;
+  }
   const seg = getSegmenter();
   let words = 0;
   if (seg) {

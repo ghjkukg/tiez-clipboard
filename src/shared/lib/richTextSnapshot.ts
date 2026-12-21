@@ -1,3 +1,4 @@
+import { ByteLruCache, estimateStringBytes } from "./lruCache";
 import { toTauriLocalImageSrc } from "./localImageSrc";
 import {
   colorToCss,
@@ -14,26 +15,26 @@ import {
   stripRichStorageMarkers
 } from "./repairHtmlFragment";
 
-const SNAPSHOT_CACHE_LIMIT = 120;
-const SNAPSHOT_CACHE_BYTE_LIMIT = 24 * 1024 * 1024;
+// Only the visible rows plus Virtuoso overscan hold snapshots at once
+// (a few dozen at most), so 48 entries / 8 MiB estimated is already
+// generous. The old 120 / 24 MiB FIFO kept snapshots for rows scrolled
+// past long ago, and a hit did not promote, so on-screen rows could be
+// evicted first. ByteLruCache promotes on hit and enforces both caps.
+const SNAPSHOT_CACHE_LIMIT = 48;
+const SNAPSHOT_CACHE_BYTE_LIMIT = 8 * 1024 * 1024;
+// A snapshot bigger than this is returned for the row that asked, but not
+// kept resident after it unmounts; regenerating one huge row on return is
+// cheaper than pinning it (and flushing smaller entries) for the session.
+const SNAPSHOT_CACHE_MAX_ENTRY_CHARS = 512 * 1024;
 const SNAPSHOT_CACHE_VERSION = "v12";
-const snapshotCache = new Map<string, { dataUrl: string; bytes: number }>();
-let snapshotCacheBytes = 0;
+const snapshotCache = new ByteLruCache<string, string>({
+  maxEntries: SNAPSHOT_CACHE_LIMIT,
+  maxBytes: SNAPSHOT_CACHE_BYTE_LIMIT,
+  sizeOf: estimateStringBytes
+});
 
 const RICH_IMAGE_FALLBACK_PREFIX = "<!--TIEZ_RICH_IMAGE:";
 const RICH_IMAGE_FALLBACK_SUFFIX = "-->";
-
-const trimCache = () => {
-  while (
-    snapshotCache.size > SNAPSHOT_CACHE_LIMIT ||
-    snapshotCacheBytes > SNAPSHOT_CACHE_BYTE_LIMIT
-  ) {
-    const first = snapshotCache.keys().next();
-    if (first.done) return;
-    snapshotCacheBytes -= snapshotCache.get(first.value)?.bytes ?? 0;
-    snapshotCache.delete(first.value);
-  }
-};
 
 const hashString = (input: string): string => {
   let hash = 2166136261;
@@ -433,24 +434,85 @@ const getThemeSnapshotStyles = () => {
 // Failed snapshots (non-data images, oversized output, …) fall back to HTML
 // rendering. Remember them so a card that remounts does not re-parse the
 // whole document just to fail again.
+//
+// Keyed by a hash of the HTML, never by the HTML itself: the old
+// Map<html, …> pinned up to 200 full documents (list HTML is capped at
+// 5,000 chars, but detail/compact callers can pass far more) for the whole
+// session, on top of the history entry that already holds the same string.
+// A hash collision here only costs a needless HTML fallback for one row.
 const failedSnapshots = new Map<string, Set<string>>();
 const FAILED_SNAPSHOT_LIMIT = 200;
+
+const failedSnapshotKey = (html: string): string => {
+  // Two FNV-1a passes with different offsets, plus length: collisions are
+  // negligible for a 200-entry memo, and the key is a few dozen bytes.
+  let a = 2166136261;
+  let b = 4242424242 % 4294967296;
+  for (let i = 0; i < html.length; i++) {
+    const code = html.charCodeAt(i);
+    a ^= code;
+    a = Math.imul(a, 16777619);
+    b ^= code + i;
+    b = Math.imul(b, 16777619);
+  }
+  return `${(a >>> 0).toString(16)}.${(b >>> 0).toString(16)}.${html.length}`;
+};
+
+// Idle release: TieZ sits hidden in the tray for hours between uses, and
+// snapshot data URLs are the largest render cache it holds. Drop both
+// caches after a few minutes without a snapshot request; the next open
+// regenerates the visible rows only. One re-armed timer, no listener.
+const SNAPSHOT_IDLE_RELEASE_MS = 5 * 60 * 1000;
+let snapshotIdleTimer: ReturnType<typeof setTimeout> | null = null;
+
+export const clearRichTextSnapshotCaches = (): void => {
+  snapshotCache.clear();
+  failedSnapshots.clear();
+};
+
+export const getRichTextSnapshotCacheStats = (): {
+  entries: number;
+  estimatedBytes: number;
+  failedEntries: number;
+} => ({
+  entries: snapshotCache.size,
+  estimatedBytes: snapshotCache.byteSize,
+  failedEntries: failedSnapshots.size
+});
+
+const armSnapshotIdleRelease = (): void => {
+  if (typeof setTimeout === "undefined") return;
+  if (snapshotIdleTimer !== null) clearTimeout(snapshotIdleTimer);
+  snapshotIdleTimer = setTimeout(() => {
+    snapshotIdleTimer = null;
+    clearRichTextSnapshotCaches();
+  }, SNAPSHOT_IDLE_RELEASE_MS);
+};
 
 export const getRichTextSnapshotDataUrl = (
   html: string,
   options: SnapshotOptions = {}
 ): string | null => {
+  armSnapshotIdleRelease();
   const size = `${options.width ?? ""}x${options.maxHeight ?? ""}`;
-  if (failedSnapshots.get(html)?.has(size)) return null;
+  const failedKey = failedSnapshotKey(html);
+  const failedSizes = failedSnapshots.get(failedKey);
+  if (failedSizes?.has(size)) {
+    // Promote so repeatedly-shown failures are not the first evicted.
+    failedSnapshots.delete(failedKey);
+    failedSnapshots.set(failedKey, failedSizes);
+    return null;
+  }
   const result = buildRichTextSnapshotDataUrl(html, options);
   if (result === null) {
-    if (!failedSnapshots.has(html) && failedSnapshots.size >= FAILED_SNAPSHOT_LIMIT) {
+    if (!failedSnapshots.has(failedKey) && failedSnapshots.size >= FAILED_SNAPSHOT_LIMIT) {
       const oldest = failedSnapshots.keys().next().value;
       if (oldest !== undefined) failedSnapshots.delete(oldest);
     }
-    const sizes = failedSnapshots.get(html) ?? new Set<string>();
+    const sizes = failedSnapshots.get(failedKey) ?? new Set<string>();
     sizes.add(size);
-    failedSnapshots.set(html, sizes);
+    failedSnapshots.delete(failedKey);
+    failedSnapshots.set(failedKey, sizes);
   }
   return result;
 };
@@ -508,7 +570,7 @@ const buildRichTextSnapshotDataUrl = (
 
     const key = `${SNAPSHOT_CACHE_VERSION}:${hashString(sourceHtml)}:${sourceHtml.length}:${width}:${maxHeight}:${hashString(themeSignature)}`;
     const cached = snapshotCache.get(key);
-    if (cached) return cached.dataUrl;
+    if (cached) return cached;
 
     const normalized = normalizeRichHtml(sourceHtml, { background: snapshotBackground, text: snapshotText });
     if (!normalized) {
@@ -751,10 +813,9 @@ const buildRichTextSnapshotDataUrl = (
       return null;
     }
 
-    const cacheBytes = dataUrl.length * 2;
-    snapshotCache.set(key, { dataUrl, bytes: cacheBytes });
-    snapshotCacheBytes += cacheBytes;
-    trimCache();
+    if (dataUrl.length <= SNAPSHOT_CACHE_MAX_ENTRY_CHARS) {
+      snapshotCache.set(key, dataUrl);
+    }
     return dataUrl;
   } catch (error) {
     logSnapshotFailure("unexpected_error", {
