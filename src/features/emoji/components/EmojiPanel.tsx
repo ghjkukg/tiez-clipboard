@@ -9,6 +9,11 @@ import { ImageOff, Plus, X } from "lucide-react";
 import { motion, AnimatePresence } from "framer-motion";
 import type { Locale } from "../../../shared/types";
 import { getEmojiName } from "../lib/emojiNames";
+import {
+  applyPastePlugins,
+  hasPasteHooks,
+  TEXT_CONTENT_TYPES
+} from "../../plugins/pluginEngine";
 
 interface EmojiPanelProps {
   t: (key: string) => string;
@@ -506,8 +511,16 @@ const EmojiPanel = ({ t, language = "zh", favorites, setFavorites, activeTab, se
   };
 
   const handleSend = async (content: string, contentType: string) => {
+    // Direct paste invokes bypass the backend's plugin bridge (that only
+    // covers Rust-initiated pastes), so run onPaste once here for text.
+    // Images are not text and stay untransformed.
+    const pasteContent =
+      TEXT_CONTENT_TYPES.has(contentType) && hasPasteHooks()
+        ? await applyPastePlugins(content, { id: 0, contentType })
+        : content;
+
     if (contentType === "text") {
-      await invoke("paste_text_directly", { content });
+      await invoke("paste_text_directly", { content: pasteContent });
       return;
     }
 
@@ -522,7 +535,7 @@ const EmojiPanel = ({ t, language = "zh", favorites, setFavorites, activeTab, se
     }
 
     await invoke("copy_to_clipboard", {
-      content,
+      content: pasteContent,
       contentType,
       paste: true,
       id: 0,
