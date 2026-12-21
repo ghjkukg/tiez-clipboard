@@ -296,8 +296,18 @@ fn on_menu_event(app: &AppHandle, id: &str) {
 
 pub fn setup(app: &tauri::App, hide_tray: bool) {
     let handle = app.handle().clone();
-    let menu = build_menu(&handle).expect("Failed to build tray menu");
-    let image = icon(false).expect("Failed to load tray icon");
+    // A tray failure must not take the whole app down at startup.
+    let (menu, image) = match (build_menu(&handle), icon(false)) {
+        (Ok(menu), Ok(image)) => (menu, image),
+        (menu, image) => {
+            crate::error!(
+                ">>> [TRAY] Setup failed: menu={:?} icon={:?}",
+                menu.err(),
+                image.err()
+            );
+            return;
+        }
+    };
 
     let mut tray_builder = TrayIconBuilder::with_id(TRAY_ID)
         .icon(image)
@@ -321,7 +331,13 @@ pub fn setup(app: &tauri::App, hide_tray: bool) {
         tray_builder = tray_builder.icon_as_template(true);
     }
 
-    let tray = tray_builder.build(app).expect("Failed to build tray");
+    let tray = match tray_builder.build(app) {
+        Ok(tray) => tray,
+        Err(err) => {
+            crate::error!(">>> [TRAY] Build failed: {err}");
+            return;
+        }
+    };
     let _ = tray.set_visible(!hide_tray);
     app.manage(tray);
     refresh(&handle);

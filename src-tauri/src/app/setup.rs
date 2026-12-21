@@ -384,47 +384,47 @@ pub(crate) fn load_settings(repo: &impl SettingsRepository) -> StartupSettings {
         persistent: repo
             .get("app.persistent")
             .unwrap_or(Some("true".to_string()))
-            .map(|v| v == "true")
+            .and_then(|v| crate::app::commands::settings_cmd::parse_bool_setting(&v))
             .unwrap_or(true),
         capture_files: repo
             .get("app.capture_files")
             .unwrap_or(Some("true".to_string()))
-            .map(|v| v == "true")
+            .and_then(|v| crate::app::commands::settings_cmd::parse_bool_setting(&v))
             .unwrap_or(true),
         capture_rich_text: repo
             .get("app.capture_rich_text")
             .unwrap_or(Some("false".to_string()))
-            .map(|v| v == "true")
+            .and_then(|v| crate::app::commands::settings_cmd::parse_bool_setting(&v))
             .unwrap_or(false),
         rich_text_snapshot_preview: repo
             .get("app.rich_text_snapshot_preview")
             .unwrap_or(Some("false".to_string()))
-            .map(|v| v == "true")
+            .and_then(|v| crate::app::commands::settings_cmd::parse_bool_setting(&v))
             .unwrap_or(false),
         deduplicate: repo
             .get("app.deduplicate")
             .unwrap_or(Some("true".to_string()))
-            .map(|v| v == "true")
+            .and_then(|v| crate::app::commands::settings_cmd::parse_bool_setting(&v))
             .unwrap_or(true),
         auto_copy_file: repo
             .get("file_transfer_auto_copy")
             .unwrap_or(Some("false".to_string()))
-            .map(|v| v == "true")
+            .and_then(|v| crate::app::commands::settings_cmd::parse_bool_setting(&v))
             .unwrap_or(false),
         silent_start: repo
             .get("app.silent_start")
             .unwrap_or(Some("true".to_string()))
-            .map(|v| v == "true")
+            .and_then(|v| crate::app::commands::settings_cmd::parse_bool_setting(&v))
             .unwrap_or(true),
         delete_after_paste: repo
             .get("app.delete_after_paste")
             .unwrap_or(Some("false".to_string()))
-            .map(|v| v == "true")
+            .and_then(|v| crate::app::commands::settings_cmd::parse_bool_setting(&v))
             .unwrap_or(false),
         privacy_protection: repo
             .get("app.privacy_protection")
             .unwrap_or(Some("false".to_string()))
-            .map(|v| v == "true")
+            .and_then(|v| crate::app::commands::settings_cmd::parse_bool_setting(&v))
             .unwrap_or(false),
         privacy_kinds: repo
             .get("app.privacy_protection_kinds")
@@ -445,7 +445,7 @@ pub(crate) fn load_settings(repo: &impl SettingsRepository) -> StartupSettings {
         sequential_mode: repo
             .get("app.sequential_mode")
             .unwrap_or(Some("false".to_string()))
-            .map(|v| v == "true")
+            .and_then(|v| crate::app::commands::settings_cmd::parse_bool_setting(&v))
             .unwrap_or(false),
         sequential_hotkey: repo
             .get("app.sequential_hotkey")
@@ -467,32 +467,32 @@ pub(crate) fn load_settings(repo: &impl SettingsRepository) -> StartupSettings {
         sound_enabled: repo
             .get("app.sound_enabled")
             .unwrap_or(Some("false".to_string()))
-            .map(|v| v == "true")
+            .and_then(|v| crate::app::commands::settings_cmd::parse_bool_setting(&v))
             .unwrap_or(false),
         paste_sound_enabled: repo
             .get("app.sound_paste_enabled")
             .unwrap_or(Some("true".to_string()))
-            .map(|v| v == "true")
+            .and_then(|v| crate::app::commands::settings_cmd::parse_bool_setting(&v))
             .unwrap_or(true),
         hide_tray_icon: repo
             .get("app.hide_tray_icon")
             .unwrap_or(Some("false".to_string()))
-            .map(|v| v == "true")
+            .and_then(|v| crate::app::commands::settings_cmd::parse_bool_setting(&v))
             .unwrap_or(false),
         hide_dock_icon: repo
             .get("app.hide_dock_icon")
             .unwrap_or(Some("false".to_string()))
-            .map(|v| v == "true")
+            .and_then(|v| crate::app::commands::settings_cmd::parse_bool_setting(&v))
             .unwrap_or(false),
         follow_mouse: repo
             .get("app.follow_mouse")
             .unwrap_or(Some("false".to_string()))
-            .map(|v| v == "true")
+            .and_then(|v| crate::app::commands::settings_cmd::parse_bool_setting(&v))
             .unwrap_or(false),
         edge_docking: repo
             .get("app.edge_docking")
             .unwrap_or(Some("false".to_string()))
-            .map(|v| v == "true")
+            .and_then(|v| crate::app::commands::settings_cmd::parse_bool_setting(&v))
             .unwrap_or(false),
         last_edge_dock: repo
             .get("app.last_edge_dock")
@@ -501,7 +501,7 @@ pub(crate) fn load_settings(repo: &impl SettingsRepository) -> StartupSettings {
         window_pinned: repo
             .get("app.window_pinned")
             .unwrap_or(Some("false".to_string()))
-            .map(|v| v == "true")
+            .and_then(|v| crate::app::commands::settings_cmd::parse_bool_setting(&v))
             .unwrap_or(false),
         window_width: repo
             .get("app.window_width")
@@ -520,23 +520,23 @@ pub(crate) fn load_settings(repo: &impl SettingsRepository) -> StartupSettings {
         arrow_key_selection: repo
             .get("app.arrow_key_selection")
             .unwrap_or(Some("true".to_string()))
-            .map(|v| v == "true")
+            .and_then(|v| crate::app::commands::settings_cmd::parse_bool_setting(&v))
             .unwrap_or(true),
         light_mode_enabled: repo
             .get("app.light_mode_enabled")
             .unwrap_or(Some("false".to_string()))
-            .map(|v| v == "true")
+            .and_then(|v| crate::app::commands::settings_cmd::parse_bool_setting(&v))
             .unwrap_or(false),
         light_mode_idle_minutes: repo
             .get("app.light_mode_idle_minutes")
             .unwrap_or(Some("15".to_string()))
-            .and_then(|v| v.parse::<u64>().ok())
+            .and_then(|v| v.trim().parse::<f64>().ok().filter(|n| n.is_finite() && *n >= 0.0).map(|n| n.round() as u64))
             .map(|v| v.clamp(1, 240))
             .unwrap_or(15),
         auto_close_server: repo
             .get("file_transfer_auto_close")
             .unwrap_or(Some("false".to_string()))
-            .map(|v| v == "true")
+            .and_then(|v| crate::app::commands::settings_cmd::parse_bool_setting(&v))
             .unwrap_or(false),
         sound_volume: repo
             .get("app.sound_volume")
@@ -553,14 +553,14 @@ pub(crate) fn load_settings(repo: &impl SettingsRepository) -> StartupSettings {
             .get("app.long_text_threshold_chars")
             .ok()
             .flatten()
-            .and_then(|v| v.parse::<u64>().ok())
+            .and_then(|v| v.trim().parse::<f64>().ok().filter(|n| n.is_finite() && *n >= 0.0).map(|n| n.round() as u64))
             .map(|v| v.clamp(1, 10_000_000))
             .unwrap_or(2000),
         sync_auto_copy: repo
             .get("app.sync_auto_copy")
             .ok()
             .flatten()
-            .map(|v| v == "true")
+            .and_then(|v| crate::app::commands::settings_cmd::parse_bool_setting(&v))
             .unwrap_or(false),
         respect_concealed: repo
             .get("app.respect_concealed")
@@ -2116,23 +2116,38 @@ fn init_win32_hooks(app: &App) {
                 windows::Win32::System::Threading::GetCurrentThreadId(),
                 Ordering::Relaxed,
             );
-            let h_instance = GetModuleHandleW(None).expect("Failed to get module handle");
-            let h_hook = SetWindowsHookExW(
+            // No expect(): a panic here kills the hook thread silently and
+            // recording/navigation/middle-click just stop working.
+            let Ok(h_instance) = GetModuleHandleW(None) else {
+                crate::error!(">>> [HOOK] GetModuleHandleW failed; keyboard/mouse hooks off");
+                return;
+            };
+            let h_hook = match SetWindowsHookExW(
                 WH_KEYBOARD_LL,
                 Some(keyboard_proc),
                 Some(HINSTANCE(h_instance.0)),
                 0,
-            )
-            .expect("Failed to set hook");
+            ) {
+                Ok(hook) => hook,
+                Err(err) => {
+                    crate::error!(">>> [HOOK] Keyboard hook failed: {err}");
+                    return;
+                }
+            };
             HOOK_HANDLE.store(h_hook.0 as _, Ordering::SeqCst);
-            let h_mouse_hook = SetWindowsHookExW(
+            match SetWindowsHookExW(
                 WH_MOUSE_LL,
                 Some(mouse_proc),
                 Some(HINSTANCE(h_instance.0)),
                 0,
-            )
-            .expect("Failed to set mouse hook");
-            HOOK_MOUSE_HANDLE.store(h_mouse_hook.0 as _, Ordering::SeqCst);
+            ) {
+                Ok(h_mouse_hook) => {
+                    HOOK_MOUSE_HANDLE.store(h_mouse_hook.0 as _, Ordering::SeqCst);
+                }
+                Err(err) => {
+                    crate::error!(">>> [HOOK] Mouse hook failed: {err}");
+                }
+            }
 
             let mut msg = MSG::default();
             while GetMessageW(&mut msg, None, 0, 0).as_bool() {
