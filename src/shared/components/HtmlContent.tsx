@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { toTauriLocalImageSrc } from "../lib/localImageSrc";
+import { ByteLruCache, estimateStringBytes } from "../lib/lruCache";
 import {
   colorToCss,
   compositeColor,
@@ -133,18 +134,56 @@ const resolveImgSource = (el: Element): string | null => {
   return src;
 };
 
-const SANITIZE_CACHE_LIMIT = 100;
-// Keyed by the HTML string itself: engines cache a string's hash, so lookups
-// stay cheap for the same item, unlike re-hashing every character per render.
 type SanitizedHtml = { html: string; hasRenderable: boolean; hasSourceStyles: boolean };
+
+// Both caches used to be plain Maps keyed by the input HTML itself, capped
+// at 100 entries FIFO with no byte bound: the key pinned the full source
+// (embedded data-URL images included) on top of the sanitized result, a
+// hit did not promote, and 200 large rich-text entries could keep hundreds
+// of megabytes resident for the session. Key by hash + length instead, so
+// only the result is retained, and bound entries and estimated bytes with
+// LRU eviction. Preview keeps the old 100-entry reach for list scrolling;
+// full renders are one detail/compact view at a time, so 32 is plenty.
+// A single result larger than the byte cap is returned but not cached.
+const SANITIZE_PREVIEW_CACHE_LIMIT = 100;
+const SANITIZE_FULL_CACHE_LIMIT = 32;
+const SANITIZE_CACHE_BYTE_LIMIT = 4 * 1024 * 1024;
+
+const createSanitizeCache = (maxEntries: number) =>
+  new ByteLruCache<string, SanitizedHtml>({
+    maxEntries,
+    maxBytes: SANITIZE_CACHE_BYTE_LIMIT,
+    sizeOf: (result) => estimateStringBytes(result.html) + 64
+  });
+
 const sanitizeCaches = {
-  preview: new Map<string, SanitizedHtml>(),
-  full: new Map<string, SanitizedHtml>()
+  preview: createSanitizeCache(SANITIZE_PREVIEW_CACHE_LIMIT),
+  full: createSanitizeCache(SANITIZE_FULL_CACHE_LIMIT)
+};
+
+// Two FNV-1a passes with different offsets, plus length (same scheme as
+// richTextSnapshot's failed-snapshot key): a collision would serve another
+// entry's already-sanitized HTML, so the key is ~64 bits of hash rather
+// than one 32-bit pass, while staying a few dozen bytes. Hashing is O(n)
+// per call, but sanitizeHTML only runs when a row's HTML actually changes
+// (see processedRef), not on every render.
+const sanitizeCacheKey = (html: string): string => {
+  let a = 2166136261;
+  let b = 4242424242;
+  for (let i = 0; i < html.length; i++) {
+    const code = html.charCodeAt(i);
+    a ^= code;
+    a = Math.imul(a, 16777619);
+    b ^= code + i;
+    b = Math.imul(b, 16777619);
+  }
+  return `${(a >>> 0).toString(16)}.${(b >>> 0).toString(16)}.${html.length}`;
 };
 
 const sanitizeHTML = (html: string, preview?: boolean) => {
   const sanitizeCache = preview ? sanitizeCaches.preview : sanitizeCaches.full;
-  const cached = sanitizeCache.get(html);
+  const cacheKey = sanitizeCacheKey(html);
+  const cached = sanitizeCache.get(cacheKey);
   if (cached) return cached;
 
   const parser = new DOMParser();
@@ -311,11 +350,9 @@ const sanitizeHTML = (html: string, preview?: boolean) => {
   const hasSourceStyles = !!doc.body.querySelector("style, tr[style], th[style], td[style], [bgcolor]");
 
   const result = { html: bodyHtml, hasRenderable, hasSourceStyles };
-  if (sanitizeCache.size >= SANITIZE_CACHE_LIMIT) {
-    const firstKey = sanitizeCache.keys().next().value;
-    if (firstKey) sanitizeCache.delete(firstKey);
-  }
-  sanitizeCache.set(html, result);
+  // Entry + byte caps and LRU trimming live in ByteLruCache; an oversized
+  // result is simply not stored and is re-sanitized on the next mount.
+  sanitizeCache.set(cacheKey, result);
   return result;
 };
 
