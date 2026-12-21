@@ -11,17 +11,31 @@ const emptyConfirm: ConfirmDialogState = {
 
 let nextToastId = 1;
 
+/** Same message pushed again within this window is dropped (e.g. a hotkey
+ *  error reported by both the register call and a backend event). */
+const TOAST_DEDUPE_MS = 4000;
+
 export const useOverlays = (t?: (key: string) => string) => {
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [confirmDialog, setConfirmDialog] = useState<ConfirmDialogState>(emptyConfirm);
   const tRef = useRef(t);
   tRef.current = t;
+  const recentToastsRef = useRef(new Map<string, { id: number; at: number }>());
 
   // Every toast goes through formatError, so raw backend errors, HTML error
   // pages or multi-KB strings are translated, stripped and shortened here.
   const pushToast = useCallback((msg: string, duration = 3000) => {
+    const formatted = formatError(msg, tRef.current);
+    const now = Date.now();
+    const recent = recentToastsRef.current;
+    for (const [key, entry] of recent) {
+      if (now - entry.at >= TOAST_DEDUPE_MS) recent.delete(key);
+    }
+    const duplicate = recent.get(formatted);
+    if (duplicate) return duplicate.id;
     const id = nextToastId++;
-    setToasts((prev) => [...prev, { id, msg: formatError(msg, tRef.current) }]);
+    recent.set(formatted, { id, at: now });
+    setToasts((prev) => [...prev, { id, msg: formatted }]);
     if (duration > 0) {
       window.setTimeout(() => {
         setToasts((prev) => prev.filter((toast) => toast.id !== id));

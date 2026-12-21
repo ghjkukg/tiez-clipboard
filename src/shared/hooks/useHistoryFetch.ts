@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import type { Dispatch, SetStateAction } from "react";
 import type { ClipboardEntry } from "../types";
@@ -40,6 +40,17 @@ export const useHistoryFetch = ({
   setIsLoadingMore
 }: UseHistoryFetchOptions) => {
   const loadingRef = useRef(false);
+  // Last fetch failure, for the caller to surface (toast). Throttled so a
+  // broken backend doesn't toast on every clipboard change.
+  const [historyError, setHistoryError] = useState<{ message: string; at: number } | null>(null);
+  const lastErrorAtRef = useRef(0);
+  const reportError = useCallback((err: unknown) => {
+    const now = Date.now();
+    if (now - lastErrorAtRef.current < 5000) return;
+    lastErrorAtRef.current = now;
+    const message = err instanceof Error ? err.message : String(err);
+    setHistoryError({ message, at: now });
+  }, []);
   const fetchSeqRef = useRef(0);
   const lastRequestedOffsetRef = useRef<number | null>(null);
   const currentOffsetRef = useRef(currentOffset);
@@ -88,8 +99,14 @@ export const useHistoryFetch = ({
             });
             data = rawResults.map(item => ({ ...item, _serverSearchMatched: parsed.raw }));
           } catch (e) {
-            console.error("Search failed, falling back", e);
-            data = [];
+            // Keep the previous list (locally filtered) instead of showing
+            // a misleading empty state, and surface the failure.
+            console.error("Search failed, keeping previous list", e);
+            if (seq === fetchSeqRef.current) {
+              reportError(e);
+              setHasMore(false);
+            }
+            return;
           }
 
           if (hasSearchFilters()) {
@@ -104,8 +121,12 @@ export const useHistoryFetch = ({
           setCurrentOffset(data.length);
           setHasMore(false);
         } else {
+          // Cap keepLoaded: after deep scrolling currentOffset can be
+          // thousands, and every clipboard change then refetched all of
+          // them over IPC. 10 pages keeps the visible area stable in
+          // practice while bounding the payload.
           const loadCount = reset && keepLoaded
-            ? Math.max(pageSize, currentOffsetRef.current)
+            ? Math.max(pageSize, Math.min(currentOffsetRef.current, pageSize * 10))
             : pageSize;
           const requestedLimit = loadCount + 1;
           const rawData = await invoke<ClipboardEntry[]>("get_clipboard_history", {
@@ -152,6 +173,7 @@ export const useHistoryFetch = ({
         console.error("无法获取历史记录", err);
         if (seq === fetchSeqRef.current) {
           lastRequestedOffsetRef.current = null;
+          reportError(err);
         }
       }
     },
@@ -164,7 +186,8 @@ export const useHistoryFetch = ({
       persistentLimitEnabled,
       setCurrentOffset,
       setHasMore,
-      setHistory
+      setHistory,
+      reportError
     ]
   );
 
@@ -186,5 +209,5 @@ export const useHistoryFetch = ({
     }
   }, [debouncedSearch, fetchHistory, hasMore, isLoadingMore, setIsLoadingMore]);
 
-  return { fetchHistory, loadMoreHistory };
+  return { fetchHistory, loadMoreHistory, historyError };
 };
