@@ -945,6 +945,7 @@ const ClipboardItem = ({
     // release the blur guard, and hide once another app took the entry.
     const finishExternalDrag = (dropEffect: DataTransfer["dropEffect"], insideWindow: boolean) => {
         canExportDragRef.current = false;
+        if (itemRef.current) itemRef.current.draggable = false;
         setIsDragging(false);
         if (dragGhostFrameRef.current !== null) cancelAnimationFrame(dragGhostFrameRef.current);
         dragGhostFrameRef.current = null;
@@ -990,16 +991,22 @@ const ClipboardItem = ({
     const hoverRequestIdRef = useRef(0);
     const compactPreviewBlockedRef = useRef(false);
     const moreActionHoverRef = useRef(false);
-    const richTextFallback = item.content_type === "rich_text" && item.html_content
-        ? (() => {
-            const { cleanHtml, imagePayload } = extractRichImageFallback(item.html_content);
-            return {
-                cleanHtml: cleanHtml || item.html_content,
-                imagePayload,
-                imageSrc: resolveRichImageSrc(imagePayload)
-            };
-        })()
-        : null;
+    // Memoized: extract/strip/tabular scans walk the whole html_content,
+    // which for rich rows can be large; re-running them on every render
+    // (selection, hover state, timers) stalls the main thread.
+    const richTextFallback = useMemo(
+        () => item.content_type === "rich_text" && item.html_content
+            ? (() => {
+                const { cleanHtml, imagePayload } = extractRichImageFallback(item.html_content);
+                return {
+                    cleanHtml: cleanHtml || item.html_content,
+                    imagePayload,
+                    imageSrc: resolveRichImageSrc(imagePayload)
+                };
+            })()
+            : null,
+        [item.content_type, item.html_content]
+    );
     const pickableTagSuggestions = useMemo(() => {
         if (!isEditingTags) return [];
         const existing = new Set(item.tags || []);
@@ -1023,11 +1030,24 @@ const ClipboardItem = ({
                 dragReleaseTimerRef.current = null;
             }, 80);
         };
+        // A press released outside the row never reaches its mouseup, so
+        // pressedHere would stay true and a later click that merely ends
+        // on this row (menu/dropdown closing under the pointer) would
+        // paste it. Clear after the current mouseup/click sequence.
+        const clearPress = () => {
+            window.setTimeout(() => {
+                pressedHereRef.current = false;
+            }, 0);
+        };
         window.addEventListener("pointerup", finishReorder, true);
         window.addEventListener("pointercancel", finishReorder, true);
+        window.addEventListener("pointerup", clearPress, true);
+        window.addEventListener("pointercancel", clearPress, true);
         return () => {
             window.removeEventListener("pointerup", finishReorder, true);
             window.removeEventListener("pointercancel", finishReorder, true);
+            window.removeEventListener("pointerup", clearPress, true);
+            window.removeEventListener("pointercancel", clearPress, true);
             if (dragReleaseTimerRef.current) clearTimeout(dragReleaseTimerRef.current);
             if (dragGhostFrameRef.current !== null) cancelAnimationFrame(dragGhostFrameRef.current);
             dragGhostRef.current?.remove();
@@ -1158,12 +1178,18 @@ const ClipboardItem = ({
             sensitiveMaskEmailDomain
         ]
     );
-    const richTextCleanHtml = stripRichStorageMarkers(richTextFallback?.cleanHtml || item.html_content || "");
+    const richTextCleanHtml = useMemo(
+        () => stripRichStorageMarkers(richTextFallback?.cleanHtml || item.html_content || ""),
+        [richTextFallback, item.html_content]
+    );
     const richTextSnapshotRenderMaxHeight = compactMode ? 100 : 200;
     const spreadsheetLikeRichSource = item.content_type === "rich_text"
         && !!item.html_content
         && isSpreadsheetLikeSource(item.source_app, item.source_app_path);
-    const tabularRichHtml = richHtmlLooksTabular(richTextCleanHtml);
+    const tabularRichHtml = useMemo(
+        () => richHtmlLooksTabular(richTextCleanHtml),
+        [richTextCleanHtml]
+    );
     const useSpreadsheetPreviewHeuristics = spreadsheetLikeRichSource && tabularRichHtml;
     const richTextHasAnimatedImageFallback = isAnimatedGifSrc(
         richTextFallback?.imagePayload || richTextFallback?.imageSrc || null
@@ -2003,13 +2029,19 @@ const ClipboardItem = ({
             id={id}
             data-test-clipboard-item
             data-clipboard-item-id={String(item.id)}
+            data-reordering={isReordering || undefined}
             role="listitem"
             aria-current={isSelected ? "true" : undefined}
             initial={false}
             animate={{ marginBottom: 0 }}
             exit={{ opacity: 0, scale: 0.95 }}
             transition={{ duration: 0.1 }}
-            draggable={!isEditingTags && !isEditingNote && !isReordering}
+            // Not draggable at rest: a whole-row draggable makes the browser
+            // turn a click with a few px of pointer drift into dragstart,
+            // which cancels mouseup/click — the row then "doesn't respond"
+            // to left click. onPointerMoveCapture arms draggable=true only
+            // after a deliberate >8px move with the button held.
+            draggable={false}
             className={`history-item ${isInteractionActive ? "selected" : ""} ${isDetailFocused ? "detail-focused" : ""} ${compactMode ? "compact" : ""} ${item.is_pinned ? "pinned" : ""} ${isDragging ? "is-dragging" : ""} ${isEditingTags ? "editing-tags" : ""} ${isEditingNote ? "editing-note" : ""} ${className || ''}`}
             onPointerDownCapture={(e) => {
                 if (dragReleaseTimerRef.current) {
@@ -2029,6 +2061,27 @@ const ClipboardItem = ({
                         })
                         .catch(console.error);
                 }
+            }}
+            onPointerMoveCapture={(e) => {
+                // Arm HTML5 drag only past the click threshold (see
+                // draggable={false} above). Direct DOM write avoids a
+                // re-render mid-gesture; React's prop stays false.
+                if (!canExportDragRef.current || isEditingTags || isEditingNote || isReorderingRef.current) return;
+                if ((e.buttons & 1) === 0) return;
+                const down = pointerDownPosRef.current;
+                const node = itemRef.current;
+                if (!down || !node || node.draggable) return;
+                if (Math.abs(e.clientX - down.x) > 8 || Math.abs(e.clientY - down.y) > 8) {
+                    node.draggable = true;
+                }
+            }}
+            onPointerUpCapture={() => {
+                if (itemRef.current) itemRef.current.draggable = false;
+            }}
+            onPointerCancelCapture={() => {
+                if (itemRef.current) itemRef.current.draggable = false;
+                pressedHereRef.current = false;
+                pointerDownPosRef.current = null;
             }}
             onMouseDownCapture={(e) => {
                 const target = e.target as HTMLElement;
@@ -2162,6 +2215,7 @@ const ClipboardItem = ({
                 // not replace what the user had copied.
             }}
             onDragEndCapture={(e) => {
+                if (itemRef.current) itemRef.current.draggable = false;
                 if (!canExportDragRef.current) return;
                 e.stopPropagation();
                 const insideWindow = e.clientX >= 0 && e.clientY >= 0
@@ -2194,7 +2248,7 @@ const ClipboardItem = ({
                 }
 
                 const now = Date.now();
-                if (now - lastPasteTriggeredRef.current < 400) return;
+                if (now - lastPasteTriggeredRef.current < 250) return;
                 lastPasteTriggeredRef.current = now;
 
                 e.preventDefault();
@@ -2221,7 +2275,7 @@ const ClipboardItem = ({
                 }
 
                 const now = Date.now();
-                if (now - lastPasteTriggeredRef.current < 400) return;
+                if (now - lastPasteTriggeredRef.current < 250) return;
                 lastPasteTriggeredRef.current = now;
 
                 void hideCompactPreview();
@@ -3005,6 +3059,12 @@ export default memo(ClipboardItem, (prevProps, nextProps) => {
         prevProps.item.source_app === nextProps.item.source_app &&
         prevProps.item.source_app_path === nextProps.item.source_app_path &&
         prevProps.item.is_pinned === nextProps.item.is_pinned &&
+        // Favorite star / pinned-window drag behaviour read these; omitting
+        // them left the row showing the old state until it remounted.
+        prevProps.item.is_favorite === nextProps.item.is_favorite &&
+        prevProps.windowPinned === nextProps.windowPinned &&
+        prevProps.className === nextProps.className &&
+        prevProps.id === nextProps.id &&
         prevProps.item.is_external === nextProps.item.is_external &&
         prevProps.item.file_preview_exists === nextProps.item.file_preview_exists &&
         // History refetches create new tag arrays; compare contents, not references.
