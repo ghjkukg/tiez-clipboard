@@ -17,6 +17,34 @@ import { getNotePlaceholder } from "../../../shared/lib/platform";
 import { hasSensitiveTag, isSensitiveTagName } from "../../../shared/lib/sensitiveTags";
 import type { ClipboardEntry } from "../../../shared/types";
 import { visibleSelection } from "../lib/selection";
+import {
+    applyPastePlugins,
+    hasPasteHooks,
+    TEXT_CONTENT_TYPES
+} from "../../plugins/pluginEngine";
+
+/**
+ * onPaste transform for this panel's direct `copy_to_clipboard` (paste: true)
+ * invokes, mirroring useClipboardActions: the backend does not re-run hooks
+ * for frontend pastes, so run them exactly once here. Returns the transformed
+ * text as contentOverride only when a plugin changed it — unchanged text
+ * sends no override, so the backend keeps the stored original (and its HTML).
+ * A long entry's list copy may be a truncated preview; fetch the full text
+ * before transforming so the override never pastes a cut-down version.
+ */
+const pastePluginOverride = async (
+    id: number,
+    content: string,
+    contentType: string
+): Promise<string | undefined> => {
+    if (!TEXT_CONTENT_TYPES.has(contentType) || !hasPasteHooks()) return undefined;
+    let full = content;
+    if (id > 0 && content.length >= 1990) {
+        full = await invoke<string>('get_clipboard_content', { id });
+    }
+    const next = await applyPastePlugins(full, { id: Math.max(id, 0), contentType });
+    return next !== full ? next : undefined;
+};
 
 interface TagManagerProps {
     t: (key: string) => string;
@@ -295,8 +323,10 @@ export default function TagManager({ t, theme, privacyProtection, primaryPasteKe
                 id !== 0 && (type === "image" || type === "video" || type === "file")
                     ? ""
                     : content;
+            const contentOverride = await pastePluginOverride(id, content, type);
             await invoke('copy_to_clipboard', {
                 content: invokeContent,
+                contentOverride,
                 contentType: type,
                 paste: true,
                 id,
@@ -573,8 +603,11 @@ export default function TagManager({ t, theme, privacyProtection, primaryPasteKe
                                                     const selectedItems = tagItems.filter((item) => selectedItemIds.has(item.id));
                                                     if (selectedItems.length > 0) {
                                                         const combinedContent = selectedItems.map((item) => item.content).join("\n");
+                                                        // One transform over the whole pasted text, not per item.
+                                                        const contentOverride = await pastePluginOverride(0, combinedContent, "text");
                                                         await invoke("copy_to_clipboard", {
                                                             content: combinedContent,
+                                                            contentOverride,
                                                             contentType: "text",
                                                             paste: true,
                                                             id: -1,
