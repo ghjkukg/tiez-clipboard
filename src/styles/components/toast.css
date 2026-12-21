@@ -23,7 +23,9 @@
   font-size: var(--font-size-base);
   font-weight: 700;
   box-shadow: var(--toast-shadow);
-  pointer-events: auto;
+  /* Toasts have no interactive elements; auto here swallowed clicks on
+     the list rows underneath for as long as the toast was visible. */
+  pointer-events: none;
   min-width: 200px;
   max-width: calc(100vw - 32px);
   text-align: center;
