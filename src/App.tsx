@@ -77,6 +77,7 @@ import { usePaneWidth } from "./shared/hooks/usePaneWidth";
 import PaneDivider from "./shared/components/PaneDivider";
 import { quickPasteOrder } from "./shared/lib/quickPasteOrder";
 import { loadPlugins, notifyPluginSelect, setPluginToastHandler } from "./features/plugins/pluginEngine";
+import { failureText } from "./shared/lib/errorMessage";
 
 
 const insertHistoryItem = (list: ClipboardEntry[], item: ClipboardEntry) => {
@@ -426,7 +427,7 @@ const App = () => {
     [history, quickPasteModifier, listIsFiltered]
   );
   const PAGE_SIZE = 80;
-  const { fetchHistory, loadMoreHistory } = useHistoryFetch({
+  const { fetchHistory, loadMoreHistory, historyError } = useHistoryFetch({
     debouncedSearch,
     typeFilter,
     sortMode: clipboardSortMode,
@@ -607,6 +608,20 @@ const App = () => {
 
 
   const { toasts, pushToast, confirmDialog, openConfirm, closeConfirm } = useOverlays(t);
+  // Latest translator for stable callbacks (saveSetting/saveAppSetting):
+  // depending on `t` directly would change their identity on every language
+  // switch and re-fire the settings-sync effects that save through them.
+  const tRef = useRef(t);
+  tRef.current = t;
+
+  // History/search fetch failures used to be console-only (search even
+  // showed an empty list). Surface them, throttled inside the hook.
+  const shownHistoryErrorAtRef = useRef(0);
+  useEffect(() => {
+    if (!historyError || shownHistoryErrorAtRef.current === historyError.at) return;
+    shownHistoryErrorAtRef.current = historyError.at;
+    pushToast(`${t('error')}: ${historyError.message}`, 4000);
+  }, [historyError, pushToast, t]);
 
 
   const fetchEffectiveTransferPath = useCallback(() => {
@@ -948,21 +963,50 @@ const App = () => {
     fetchHistory
   });
 
+  // Latest saveAppSetting attempt per key, so a slow failure cannot roll
+  // back a newer value for the same key (sliders/typing save in bursts).
+  const saveAppSettingSeqRef = useRef(0);
+  const latestSaveAppSettingRef = useRef(new Map<string, number>());
+
   const saveAppSetting = useCallback(async (type: string, path: string) => {
     const key = `app.${type}`;
     console.log(`[THEME DEBUG] saveAppSetting called: key=${key}, value=${path}`);
-    setAppSettings(prev => ({ ...prev, [key]: path }));
+    const seq = ++saveAppSettingSeqRef.current;
+    latestSaveAppSettingRef.current.set(key, seq);
+
+    // Capture the value being replaced inside the updater: queued updaters
+    // run in order, so rapid saves each see the previous optimistic value.
+    let previous: string | undefined;
+    let hadPrevious = false;
+    let capturedPrevious = false;
+    setAppSettings(prev => {
+      if (!capturedPrevious) {
+        capturedPrevious = true;
+        hadPrevious = key in prev;
+        previous = prev[key];
+      }
+      return { ...prev, [key]: path };
+    });
 
     // Sync theme-related settings to localStorage for instant startup (prevents flash)
+    const localStorageKey = ({
+      native_palette: 'tiez_native_palette',
+      theme: 'tiez_theme',
+      color_mode: 'tiez_color_mode',
+      compact_mode: 'tiez_compact_mode',
+      compact_show_time: 'tiez_compact_show_time',
+      language: 'tiez_language'
+    } as Record<string, string>)[type];
+    // undefined = no mirror (or unreadable): nothing to roll back there.
+    let previousLocal: string | null | undefined;
     try {
-      if (type === 'native_palette') localStorage.setItem('tiez_native_palette', path);
-      if (type === 'theme') localStorage.setItem('tiez_theme', path);
-      if (type === 'color_mode') localStorage.setItem('tiez_color_mode', path);
-      if (type === 'compact_mode') localStorage.setItem('tiez_compact_mode', path);
-      if (type === 'compact_show_time') localStorage.setItem('tiez_compact_show_time', path);
-      if (type === 'language') localStorage.setItem('tiez_language', path);
+      if (localStorageKey) {
+        previousLocal = localStorage.getItem(localStorageKey);
+        localStorage.setItem(localStorageKey, path);
+      }
     } catch (e) {
       // Ignore localStorage errors
+      previousLocal = undefined;
     }
 
     try {
@@ -970,19 +1014,67 @@ const App = () => {
       console.log(`[THEME DEBUG] saveAppSetting success: key=${key}`);
     } catch (err) {
       console.error("保存设置失败", err);
+      // Roll the optimistic appSettings/localStorage values back so nothing
+      // claims a value the backend rejected — unless a newer save for this
+      // key has already superseded this attempt. Callers' own dedicated
+      // state (setTheme etc.) cannot be reverted generically here, so the
+      // toast below is what tells the user it did not persist.
+      // pushToast dedupes identical messages for 4s, so a broken backend
+      // does not stack one toast per keystroke/slider step.
+      if (latestSaveAppSettingRef.current.get(key) === seq) {
+        setAppSettings(prev => {
+          if (prev[key] !== path) return prev;
+          const next = { ...prev };
+          if (hadPrevious) {
+            next[key] = previous as string;
+          } else {
+            delete next[key];
+          }
+          return next;
+        });
+        try {
+          if (
+            localStorageKey &&
+            previousLocal !== undefined &&
+            localStorage.getItem(localStorageKey) === path
+          ) {
+            if (previousLocal === null) {
+              localStorage.removeItem(localStorageKey);
+            } else {
+              localStorage.setItem(localStorageKey, previousLocal);
+            }
+          }
+        } catch (e) {
+          // Ignore localStorage errors
+        }
+      }
+      pushToast(failureText(tRef.current("settings_save_failed"), err), 4000);
+    } finally {
+      if (latestSaveAppSettingRef.current.get(key) === seq) {
+        latestSaveAppSettingRef.current.delete(key);
+      }
     }
-  }, [setAppSettings]);
+  }, [pushToast, setAppSettings]);
 
   const saveSetting = useCallback((key: string, val: string) => {
+    // No optimistic state is owned here (callers set their own before
+    // calling), so a failure can only be surfaced, not rolled back.
+    // pushToast dedupes identical messages for 4s.
     invoke("save_setting", { key, value: val })
       .then(() => {
-        if (key === "app.emoji_favorites") {
-          return invoke("request_cloud_sync");
-        }
-        return undefined;
+        if (key !== "app.emoji_favorites") return undefined;
+        // The setting itself saved; a failed sync request is a sync
+        // failure, not a save failure, so report it as such.
+        return invoke("request_cloud_sync").catch((err) => {
+          console.error("请求云同步失败", err);
+          pushToast(failureText(tRef.current("sync_now_failed"), err), 4000);
+        });
       })
-      .catch(console.error);
-  }, []);
+      .catch((err) => {
+        console.error("保存设置失败", err);
+        pushToast(failureText(tRef.current("settings_save_failed"), err), 4000);
+      });
+  }, [pushToast]);
 
   const updateClipboardSortMode = useCallback(
     (mode: ClipboardSortMode) => {
