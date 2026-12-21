@@ -1323,8 +1323,9 @@ pub fn clipboard_image_fallback_data_url() -> Option<String> {
 }
 
 pub use pipeline::{
-    plugin_capture_active, plugin_capture_respond, set_plugin_capture_active, ClipboardData,
-    ClipboardPipeline, PipelineContext,
+    apply_plugin_paste, apply_plugin_paste_blocking, plugin_capture_active,
+    plugin_capture_respond, plugin_paste_active, plugin_paste_respond, set_plugin_capture_active,
+    set_plugin_paste_active, ClipboardData, ClipboardPipeline, PipelineContext,
 };
 pub use utils::{
     app_likely_word_processor, attach_rich_image_fallback, attach_rich_named_formats,

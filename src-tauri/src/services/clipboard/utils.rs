@@ -1516,21 +1516,25 @@ pub fn externalize_rich_image_fallback(html: &str, data_dir: &Path) -> String {
 }
 
 pub fn truncate_entry_for_ui(mut entry: ClipboardEntry) -> ClipboardEntry {
-    if (entry.content_type == "text"
-        || entry.content_type == "code"
-        || entry.content_type == "url"
-        || entry.content_type == "rich_text")
-        && entry.content.chars().count() > 2000
+    if matches!(
+        entry.content_type.as_str(),
+        "text" | "code" | "url" | "rich_text"
+    ) && entry.content.len() > 2000
     {
-        entry.content = format!(
-            "{}... [Truncated for speed]",
-            entry.content.chars().take(2000).collect::<String>()
-        );
+        // Bounded scan: chars().count() walked the whole (up to 8 MB) entry
+        // on every capture just to decide whether to truncate.
+        let head: String = entry.content.chars().take(2001).collect();
+        if head.chars().count() > 2000 {
+            entry.content = format!(
+                "{}... [Truncated for speed]",
+                head.chars().take(2000).collect::<String>()
+            );
+        }
     }
 
     // Also truncate HTML content up to a certain point for UI preview
     if let Some(ref html) = entry.html_content {
-        if html.chars().count() > HTML_PREVIEW_MAX_CHARS {
+        if html.len() > HTML_PREVIEW_MAX_CHARS && html.chars().take(HTML_PREVIEW_MAX_CHARS + 1).count() > HTML_PREVIEW_MAX_CHARS {
             entry.html_content = truncate_html_for_preview(html);
         }
     }

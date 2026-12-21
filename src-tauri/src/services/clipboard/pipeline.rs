@@ -57,7 +57,7 @@ impl PipelineContext {
 
         let timestamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .unwrap()
+            .unwrap_or_default()
             .as_millis() as i64;
 
         Self {
@@ -125,6 +125,109 @@ pub fn plugin_capture_respond(id: u64, action: String, text: Option<String>) {
             let _ = tx.send((action, text));
         }
     }
+}
+
+// --- Plugin paste interception (TieZ.onPaste) for Rust-initiated pastes ---
+// The frontend transform only covers pastes it starts itself. Sequential
+// queue steps, quick-paste number keys, the plain-paste hotkey and sync
+// auto-copy write the clipboard from Rust, so they ask the frontend through
+// the same heartbeat pattern as onCapture: `plugin-paste-request` out,
+// `plugin_paste_respond` back, 300 ms budget, original text on any failure.
+// The gate stays off until the frontend calls `set_plugin_paste_active`
+// (heartbeat while onPaste hooks exist), so an older frontend that does not
+// listen for the event never adds latency to a paste.
+static PLUGIN_PASTE_ACTIVE: AtomicBool = AtomicBool::new(false);
+fn pending_pastes() -> &'static Mutex<HashMap<u64, mpsc::Sender<Option<String>>>> {
+    static PENDING: OnceLock<Mutex<HashMap<u64, mpsc::Sender<Option<String>>>>> = OnceLock::new();
+    PENDING.get_or_init(|| Mutex::new(HashMap::new()))
+}
+fn paste_last_ping() -> &'static Mutex<Option<std::time::Instant>> {
+    static PING: OnceLock<Mutex<Option<std::time::Instant>>> = OnceLock::new();
+    PING.get_or_init(|| Mutex::new(None))
+}
+pub fn set_plugin_paste_active(active: bool) {
+    PLUGIN_PASTE_ACTIVE.store(active, Ordering::Relaxed);
+    if active {
+        if let Ok(mut ping) = paste_last_ping().lock() {
+            *ping = Some(std::time::Instant::now());
+        }
+    }
+}
+pub fn plugin_paste_active() -> bool {
+    if !PLUGIN_PASTE_ACTIVE.load(Ordering::Relaxed) {
+        return false;
+    }
+    paste_last_ping()
+        .lock()
+        .map(|ping| ping.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(15)))
+        .unwrap_or(false)
+}
+pub fn plugin_paste_respond(id: u64, text: Option<String>) {
+    if let Ok(mut map) = pending_pastes().lock() {
+        if let Some(tx) = map.remove(&id) {
+            let _ = tx.send(text);
+        }
+    }
+}
+
+/// Blocking form for worker threads (sync auto-copy). Never call on the
+/// main thread; async callers use `apply_plugin_paste`.
+pub fn apply_plugin_paste_blocking(
+    app: &AppHandle,
+    text: &str,
+    item_id: i64,
+    content_type: &str,
+) -> String {
+    if !plugin_paste_active() || text.is_empty() || text.len() > 1024 * 1024 {
+        return text.to_string();
+    }
+    let id = CAPTURE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let (tx, rx) = mpsc::channel();
+    match pending_pastes().lock() {
+        Ok(mut map) => {
+            map.insert(id, tx);
+        }
+        Err(_) => return text.to_string(),
+    }
+    let payload = serde_json::json!({
+        "id": id, "text": text, "itemId": item_id, "contentType": content_type,
+    });
+    if app.emit("plugin-paste-request", payload).is_err() {
+        if let Ok(mut map) = pending_pastes().lock() {
+            map.remove(&id);
+        }
+        return text.to_string();
+    }
+    match rx.recv_timeout(std::time::Duration::from_millis(300)) {
+        Ok(Some(new_text)) if new_text.len() <= 8 * 1024 * 1024 => new_text,
+        _ => {
+            if let Ok(mut map) = pending_pastes().lock() {
+                map.remove(&id);
+            }
+            text.to_string()
+        }
+    }
+}
+
+/// Async form: the 300 ms wait runs on a blocking thread, not a runtime
+/// worker or the main thread.
+pub async fn apply_plugin_paste(
+    app: &AppHandle,
+    text: String,
+    item_id: i64,
+    content_type: &str,
+) -> String {
+    if !plugin_paste_active() || text.is_empty() || text.len() > 1024 * 1024 {
+        return text;
+    }
+    let app = app.clone();
+    let content_type = content_type.to_string();
+    let fallback = text.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        apply_plugin_paste_blocking(&app, &text, item_id, &content_type)
+    })
+    .await
+    .unwrap_or(fallback)
 }
 
 pub struct PluginCaptureStage;
@@ -681,7 +784,7 @@ impl PipelineStage for PersistenceStage {
             // Use a unique negative ID for new session-only items
             let id = -(SystemTime::now()
                 .duration_since(UNIX_EPOCH)
-                .unwrap()
+                .unwrap_or_default()
                 .as_micros() as i64
                 / 1000);
             entry.id = id;
