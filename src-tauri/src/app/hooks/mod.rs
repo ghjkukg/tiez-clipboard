@@ -65,9 +65,9 @@ fn quick_paste_modifier_from_settings() -> &'static str {
     // the hook) and never allocate.
     if let Some(handle) = GLOBAL_APP_HANDLE.get() {
         let settings = handle.state::<SettingsState>();
-        if let Ok(modifier) = settings.quick_paste_modifier.try_lock() {
-            let modifier = modifier.trim();
-            return if modifier.eq_ignore_ascii_case("ctrl")
+        if let Ok(guard) = settings.quick_paste_modifier.try_lock() {
+            let modifier = guard.trim();
+            let result = if modifier.eq_ignore_ascii_case("ctrl")
                 || modifier.eq_ignore_ascii_case("control")
             {
                 "ctrl"
@@ -86,6 +86,8 @@ fn quick_paste_modifier_from_settings() -> &'static str {
             } else {
                 "disabled"
             };
+            drop(guard);
+            return result;
         }
     }
     "disabled"
