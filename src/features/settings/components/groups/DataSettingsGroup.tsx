@@ -1,7 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { open, ask, message } from "@tauri-apps/plugin-dialog";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import {
     AlertTriangle,
     ArchiveRestore,
@@ -19,6 +19,7 @@ import AppModal from "../../../../shared/components/AppModal";
 import { withNativeDialog } from "../../../../shared/lib/focus";
 import { isMacPlatform, isWindowsPlatform } from "../../../../shared/lib/platform";
 import { formatError } from "../../../../shared/lib/errorMessage";
+import { reportSettingError } from "../../utils/settingError";
 
 interface DataSettingsGroupProps {
     t: (key: string) => string;
@@ -115,6 +116,7 @@ const DataSettingsGroup = ({
     const [modalOpen, setModalOpen] = useState(false);
     const [step, setStep] = useState<ImportStep>("apps");
     const [discovering, setDiscovering] = useState(false);
+    const [discoverFailed, setDiscoverFailed] = useState(false);
     const [discovered, setDiscovered] = useState<DiscoveredImportSource[]>([]);
     const [selectedApp, setSelectedApp] = useState<SupportedImportApp | null>(null);
     const [selectedPath, setSelectedPath] = useState("");
@@ -122,6 +124,9 @@ const DataSettingsGroup = ({
     const [report, setReport] = useState<ImportReport | null>(null);
     const [importError, setImportError] = useState("");
     const importing = step === "progress";
+    // `importing` is state: two clicks in the same tick both see it false
+    // and would run the import twice concurrently.
+    const importStartedRef = useRef(false);
 
     const supportedApps = isMacPlatform()
         ? allImportApps.filter((app) => app.id === "maccy")
@@ -149,13 +154,17 @@ const DataSettingsGroup = ({
         setReport(null);
         setImportError("");
         setDiscovering(true);
+        setDiscoverFailed(false);
         try {
             setDiscovered(await invoke<DiscoveredImportSource[]>(
                 "discover_clipboard_import_sources"
             ));
         } catch (error) {
+            // Not the same as "no database found": say the look-up failed
+            // instead of reporting every app as not detected.
             console.error(error);
             setDiscovered([]);
+            setDiscoverFailed(true);
         } finally {
             setDiscovering(false);
         }
@@ -172,29 +181,36 @@ const DataSettingsGroup = ({
 
     const chooseImportFile = async () => {
         if (!selectedApp || importing) return;
-        const selected = await withNativeDialog(() => open({
-            directory: false,
-            multiple: false,
-            title: t(selectedApp.chooseKey),
-            filters: [
-                {
-                    name: t(selectedApp.fileTypeKey),
-                    extensions: selectedApp.extensions
-                }
-            ]
-        }), "settings:choose-import-source");
+        let selected: string | string[] | null;
+        try {
+            selected = await withNativeDialog(() => open({
+                directory: false,
+                multiple: false,
+                title: t(selectedApp.chooseKey),
+                filters: [
+                    {
+                        name: t(selectedApp.fileTypeKey),
+                        extensions: selectedApp.extensions
+                    }
+                ]
+            }), "settings:choose-import-source");
+        } catch (error) {
+            reportSettingError(t, error, "open_failed");
+            return;
+        }
         if (selected && !Array.isArray(selected)) {
             setSelectedPath(selected);
         }
     };
 
     const startImport = async () => {
-        if (!selectedApp || importing) return;
+        if (!selectedApp || importing || importStartedRef.current) return;
         if (!selectedPath) {
             await chooseImportFile();
             return;
         }
 
+        importStartedRef.current = true;
         const operationId = createOperationId();
         setStep("progress");
         setProgress({
@@ -240,6 +256,7 @@ const DataSettingsGroup = ({
             setStep("error");
         } finally {
             unlisten?.();
+            importStartedRef.current = false;
         }
     };
 
@@ -275,7 +292,9 @@ const DataSettingsGroup = ({
                                                 ? t("third_party_import_detecting")
                                                 : detected
                                                     ? t("third_party_import_detected")
-                                                    : t("third_party_import_not_detected")}
+                                                    : discoverFailed
+                                                        ? t("third_party_import_detect_failed")
+                                                        : t("third_party_import_not_detected")}
                                         </span>
                                     </span>
                                     <ChevronRight size={17} aria-hidden="true" />
@@ -401,7 +420,7 @@ const DataSettingsGroup = ({
                         <details className="clipboard-import-warnings">
                             <summary>{t("third_party_import_warnings")}</summary>
                             <ul>
-                                {report.warnings.map((warning) => <li key={warning}>{warning}</li>)}
+                                {report.warnings.map((warning, index) => <li key={`${index}-${warning}`}>{warning}</li>)}
                             </ul>
                         </details>
                     )}
@@ -517,7 +536,7 @@ const DataSettingsGroup = ({
                                 </div>
                             </div>
                             <div className="data-panel settings-path-panel is-static">
-                                {dataPath}
+                                {dataPath || t("not_set")}
                             </div>
                             <span className="item-desc">{t("data_path_portable_hint")}</span>
                         </div>

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type ComponentType, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type ComponentType, type ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { ChevronDown, ChevronRight } from "lucide-react";
 import ConfigShareQr from "../ConfigShareQr";
@@ -11,6 +11,8 @@ import E2eKeyPanel from "./E2eKeyPanel";
 import { save as saveDialog } from "@tauri-apps/plugin-dialog";
 import { listen } from "@tauri-apps/api/event";
 import { withNativeDialog } from "../../../../shared/lib/focus";
+import { parsePort, runSettingInvoke } from "../../utils/settingError";
+import { formatError } from "../../../../shared/lib/errorMessage";
 import {
     buildSmsForwarderConfig,
     SMSFORWARDER_RELEASES_URL,
@@ -87,10 +89,21 @@ const SyncSettingsGroup = ({
     const [mqttMode, setMqttMode] = useState<"lan" | "server">("lan");
     const [lanInfo, setLanInfo] = useState<{ ip: string; port: number; running: boolean; error: string | null } | null>(null);
     const [modeNotice, setModeNotice] = useState("");
+    const [loadFailed, setLoadFailed] = useState(false);
+    // Last port that was actually saved; an invalid edit reverts to it
+    // instead of persisting junk the broker restart then chokes on.
+    const lastSavedPort = useRef(mqttPort);
+    const portEditing = useRef(false);
+    useEffect(() => {
+        if (!portEditing.current && parsePort(mqttPort) !== null) lastSavedPort.current = mqttPort;
+    }, [mqttPort]);
     const refreshLanInfo = useCallback(() => {
         invoke<{ ip: string; port: number; running: boolean; error: string | null }>('get_lan_mqtt_info')
             .then(setLanInfo)
-            .catch(console.error);
+            .catch((error) => {
+                console.error(error);
+                setLoadFailed(true);
+            });
     }, []);
     useEffect(() => {
         invoke<Record<string, string>>('get_settings')
@@ -104,12 +117,21 @@ const SyncSettingsGroup = ({
                     setMqttMode(server && server !== 'broker-cn.emqx.io' ? 'server' : 'lan');
                 }
             })
-            .catch(console.error);
+            .catch((error) => {
+                console.error(error);
+                setLoadFailed(true);
+            });
         refreshLanInfo();
         const unlisten = listen<string>('mqtt-lan-error', () => refreshLanInfo());
         return () => { unlisten.then((fn) => fn()); };
     }, [refreshLanInfo]);
-    useEffect(() => { refreshLanInfo(); }, [mqttMode, mqttEnabled, refreshLanInfo]);
+    useEffect(() => {
+        refreshLanInfo();
+        // The LAN broker starts asynchronously after a mode/enable change;
+        // one immediate read still shows the old address or error.
+        const timer = window.setTimeout(refreshLanInfo, 1500);
+        return () => window.clearTimeout(timer);
+    }, [mqttMode, mqttEnabled, refreshLanInfo]);
     return (
     <div className={`settings-group ${collapsed ? 'collapsed' : ''}`}>
         <button type="button" className="group-header" aria-expanded={!collapsed} onClick={onToggle}>
@@ -126,17 +148,20 @@ const SyncSettingsGroup = ({
         </button>
         {!collapsed && (
             <div className="group-content">
+                {loadFailed && (
+                    <div className="settings-notice" role="alert"><span>{t('settings_load_failed')}</span></div>
+                )}
                 <div className="settings-notice settings-notice--action">
                     <span>{t('mqtt_tutorial_hint')}</span>
                     <button
                         type="button"
                         className="settings-action-button settings-action-button--small"
                         onClick={() => {
-                            invoke("open_content", {
+                            runSettingInvoke(t, invoke("open_content", {
                                 id: 0,
                                 content: 'https://my.feishu.cn/docx/JFjVdSqaGou5ZDxFGUZczCz2nth?from=from_copylink',
                                 contentType: 'url'
-                            });
+                            }), undefined, "open_failed");
                         }}
                     >
                         {t('view_tutorial')}
@@ -195,7 +220,7 @@ const SyncSettingsGroup = ({
                                 setMqttNotificationEnabled(true);
                                 saveMqtt('mqtt_notification_enabled', 'true');
                                 setSyncAutoCopy(true);
-                                invoke('save_setting', { key: 'app.sync_auto_copy', value: 'true' }).catch(console.error);
+                                runSettingInvoke(t, invoke('save_setting', { key: 'app.sync_auto_copy', value: 'true' }));
                                 setMqttEnabled(true);
                                 saveMqtt('mqtt_enabled', 'true');
                                 setModeNotice(t('mqtt_mode_switch_reexport'));
@@ -207,7 +232,7 @@ const SyncSettingsGroup = ({
                             saveMqtt('mqtt_mode', 'server');
                             setMqttProtocol('mqtts://');
                             saveMqtt('mqtt_protocol', 'mqtts://');
-                            invoke('save_setting', { key: 'mqtt_ssl', value: 'true' }).catch(console.error);
+                            runSettingInvoke(t, invoke('save_setting', { key: 'mqtt_ssl', value: 'true' }));
                             setMqttServer('broker-cn.emqx.io');
                             saveMqtt('mqtt_server', 'broker-cn.emqx.io');
                             setMqttPort('8883');
@@ -221,7 +246,7 @@ const SyncSettingsGroup = ({
                             setMqttNotificationEnabled(true);
                             saveMqtt('mqtt_notification_enabled', 'true');
                             setSyncAutoCopy(true);
-                            invoke('save_setting', { key: 'app.sync_auto_copy', value: 'true' }).catch(console.error);
+                            runSettingInvoke(t, invoke('save_setting', { key: 'app.sync_auto_copy', value: 'true' }));
                             setMqttEnabled(true);
                             saveMqtt('mqtt_enabled', 'true');
                         }}
@@ -242,6 +267,10 @@ const SyncSettingsGroup = ({
                                 }
                             } else if (!mqttServer.trim() || !mqttTopic.trim()) {
                                 setSmsExportStatus(t('smsforwarder_export_need_topic'));
+                                return;
+                            }
+                            if (mqttMode === 'server' && parsePort(mqttPort) === null) {
+                                setSmsExportStatus(t('port_invalid'));
                                 return;
                             }
                             try {
@@ -278,6 +307,7 @@ const SyncSettingsGroup = ({
                                 setSmsExportStatus(t('smsforwarder_export_done'));
                             } catch (error) {
                                 console.error("Failed to export SmsForwarder config", error);
+                                setSmsExportStatus(`${t('smsforwarder_export_failed')}：${formatError(error, t)}`);
                             }
                         }}
                     >
@@ -287,11 +317,11 @@ const SyncSettingsGroup = ({
                         type="button"
                         className="settings-action-button settings-action-button--small"
                         onClick={() => {
-                            invoke("open_content", {
+                            runSettingInvoke(t, invoke("open_content", {
                                 id: 0,
                                 content: SMSFORWARDER_RELEASES_URL,
                                 contentType: 'url'
-                            });
+                            }), undefined, "open_failed");
                         }}
                     >
                         {t('smsforwarder_download_apk')}
@@ -323,10 +353,10 @@ const SyncSettingsGroup = ({
                         onChange={(e) => {
                             const val = e.target.checked;
                             setSyncAutoCopy(val);
-                            invoke('save_setting', {
+                            runSettingInvoke(t, invoke('save_setting', {
                                 key: 'app.sync_auto_copy',
                                 value: String(val)
-                            }).catch(console.error);
+                            }), () => setSyncAutoCopy(!val));
                         }}
                     />
                 </div>
@@ -363,10 +393,10 @@ const SyncSettingsGroup = ({
                                     const protocol = e.target.value;
                                     setMqttProtocol(protocol);
                                     saveMqtt('mqtt_protocol', protocol);
-                                    invoke('save_setting', {
+                                    runSettingInvoke(t, invoke('save_setting', {
                                         key: 'mqtt_ssl',
                                         value: String(protocol === 'mqtts://' || protocol === 'wss://')
-                                    }).catch(console.error);
+                                    }));
                                     // Auto-update port based on protocol
                                     let defaultPort = '1883';
                                     if (protocol === 'mqtts://') defaultPort = '8883';
@@ -411,7 +441,22 @@ const SyncSettingsGroup = ({
                             <input
                                 className="search-input settings-field"
                                 value={mqttPort}
-                                onChange={e => { setMqttPort(e.target.value); saveMqtt('mqtt_port', e.target.value); }}
+                                inputMode="numeric"
+                                onFocus={() => { portEditing.current = true; }}
+                                onChange={e => { setMqttPort(e.target.value); }}
+                                onBlur={() => {
+                                    portEditing.current = false;
+                                    const port = parsePort(mqttPort);
+                                    if (port === null) {
+                                        setMqttPort(lastSavedPort.current);
+                                        setModeNotice(t('mqtt_port_invalid'));
+                                        return;
+                                    }
+                                    lastSavedPort.current = String(port);
+                                    setMqttPort(String(port));
+                                    saveMqtt('mqtt_port', String(port));
+                                }}
+                                onKeyDown={e => { if (e.key === 'Enter') e.currentTarget.blur(); }}
                                 placeholder="1883"
                             />
                         </div>

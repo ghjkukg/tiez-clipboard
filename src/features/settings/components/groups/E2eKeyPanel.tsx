@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { LabelWithHint } from "../SettingsHint";
+import { reportSettingError } from "../../utils/settingError";
 
 interface E2eKeyPanelProps {
     t: (key: string) => string;
@@ -24,30 +25,67 @@ const E2eKeyPanel = ({ t, e2eKey, saveE2eKey, hintPrefix }: E2eKeyPanelProps) =>
     // Rotating or removing the key cuts this device off until every other
     // device changes too, so both take a second click.
     const [armed, setArmed] = useState<"rotate" | "disable" | null>(null);
+    const [fingerprintFailed, setFingerprintFailed] = useState(false);
 
     useEffect(() => {
         if (!e2eKey) {
             setFingerprint(null);
+            setFingerprintFailed(false);
             return;
         }
-        invoke<string | null>("e2e_key_fingerprint", { key: e2eKey }).then(setFingerprint).catch(() => setFingerprint(null));
+        let cancelled = false;
+        invoke<string | null>("e2e_key_fingerprint", { key: e2eKey })
+            .then((value) => {
+                if (cancelled) return;
+                setFingerprint(value);
+                // A key exists but has no fingerprint: that is a failed
+                // read, not "encryption off" (which offers to generate a
+                // new key over the old one).
+                setFingerprintFailed(value === null);
+            })
+            .catch((error) => {
+                console.error(error);
+                if (!cancelled) {
+                    setFingerprint(null);
+                    setFingerprintFailed(true);
+                }
+            });
+        return () => {
+            cancelled = true;
+        };
     }, [e2eKey]);
 
     const apply = async (value: string) => {
-        await saveE2eKey(value);
+        try {
+            await saveE2eKey(value);
+        } catch (error) {
+            reportSettingError(t, error, "e2e_save_failed");
+            return;
+        }
         setArmed(null);
         setRevealed(false);
         setDraft("");
         setDraftInvalid(false);
     };
 
+    const generate = async () => {
+        try {
+            await apply(await invoke<string>("generate_e2e_key"));
+        } catch (error) {
+            reportSettingError(t, error, "e2e_save_failed");
+        }
+    };
+
     const saveDraft = async () => {
-        const valid = await invoke<string | null>("e2e_key_fingerprint", { key: draft }).catch(() => null);
+        // Check the trimmed key that will actually be saved: a pasted key
+        // with a trailing newline used to read as invalid.
+        const trimmed = draft.trim();
+        const valid = await invoke<string | null>("e2e_key_fingerprint", { key: trimmed }).catch(() => null);
         if (!valid) {
             setDraftInvalid(true);
             return;
         }
-        await apply(draft.trim());
+        await apply(trimmed);
     };
 
     const confirmOr = (action: "rotate" | "disable", run: () => Promise<void>) => {
@@ -59,7 +97,9 @@ const E2eKeyPanel = ({ t, e2eKey, saveE2eKey, hintPrefix }: E2eKeyPanelProps) =>
         <>
             <h4 className="settings-section-title">{t("e2e_section")}</h4>
             <p className="settings-section-desc">{t("e2e_shared_desc")}</p>
-            {fingerprint ? (
+            {fingerprintFailed ? (
+                <div className="settings-notice" role="alert"><span>{t("e2e_load_failed")}</span></div>
+            ) : fingerprint ? (
                 <>
                     <div className="setting-item">
                         <LabelWithHint label={t("e2e_fingerprint")} hint={t("e2e_fingerprint_hint")} hintKey={`${hintPrefix}_e2e_fingerprint`} />
@@ -75,7 +115,7 @@ const E2eKeyPanel = ({ t, e2eKey, saveE2eKey, hintPrefix }: E2eKeyPanelProps) =>
                     <div className="setting-item">
                         <LabelWithHint label={t("e2e_manage")} hint={t("e2e_change_warning")} hintKey={`${hintPrefix}_e2e_manage`} />
                         <div className="e2e-actions">
-                            <button type="button" className="settings-action-button settings-action-button--small" onClick={() => confirmOr("rotate", async () => apply(await invoke<string>("generate_e2e_key")))}>
+                            <button type="button" className="settings-action-button settings-action-button--small" onClick={() => confirmOr("rotate", generate)}>
                                 {t(armed === "rotate" ? "e2e_confirm_again" : "e2e_rotate")}
                             </button>
                             <button type="button" className="settings-action-button settings-action-button--small" onClick={() => confirmOr("disable", () => apply(""))}>
@@ -92,7 +132,7 @@ const E2eKeyPanel = ({ t, e2eKey, saveE2eKey, hintPrefix }: E2eKeyPanelProps) =>
                             hint={`${t("e2e_before_enable")}\n${t("e2e_upgrade_first")}\n${t("e2e_plaintext_dropped")}`}
                             hintKey={`${hintPrefix}_e2e_off`}
                         />
-                        <button type="button" className="settings-action-button settings-action-button--small" onClick={async () => apply(await invoke<string>("generate_e2e_key"))}>
+                        <button type="button" className="settings-action-button settings-action-button--small" onClick={() => void generate()}>
                             {t("e2e_generate")}
                         </button>
                     </div>

@@ -5,6 +5,7 @@ import { ChevronDown, ChevronRight, HelpCircle } from "lucide-react";
 import { motion } from "framer-motion";
 import { QRCodeCanvas } from "qrcode.react";
 import { buildPairingUrl } from "../../../file-transfer/utils/transferHelpers";
+import { parsePort, reportSettingError, runSettingInvoke } from "../../utils/settingError";
 
 interface FileTransferSettingsGroupProps {
     t: (key: string) => string;
@@ -81,14 +82,20 @@ const FileTransferSettingsGroup = ({
                             checked={fileServerEnabled}
                             onChange={(e) => {
                                 const val = e.target.checked;
+                                // Number("") is 0 and Number("99999") is an
+                                // integer: both used to reach the backend.
+                                const port = parsePort(fileServerPort);
+                                if (val && port === null) {
+                                    reportSettingError(t, t('port_invalid'), "settings_apply_failed");
+                                    return;
+                                }
                                 setFileServerEnabled(val);
-                                const port = Number(fileServerPort);
                                 invoke("toggle_file_server", {
                                     enabled: val,
-                                    port: Number.isInteger(port) ? port : undefined
+                                    port: port ?? undefined
                                 }).catch((error) => {
                                     setFileServerEnabled(!val);
-                                    console.error("Failed to toggle file server:", error);
+                                    reportSettingError(t, error, "settings_apply_failed");
                                 });
                             }}
                         />
@@ -103,6 +110,7 @@ const FileTransferSettingsGroup = ({
                             <input
                                 className="search-input settings-field settings-field--sm settings-field--numeric"
                                 value={fileServerPort}
+                                inputMode="numeric"
                                 onChange={e => { setFileServerPort(e.target.value); }}
                                 onBlur={() => applyFileServerPort(fileServerPort)}
                                 onKeyDown={(e) => {
@@ -123,8 +131,9 @@ const FileTransferSettingsGroup = ({
                                         value={localIp}
                                         onChange={(e) => {
                                             const newIp = e.target.value;
+                                            const previousIp = localIp;
                                             setLocalIp(newIp);
-                                            invoke("set_display_ip", { ip: newIp }).catch(console.error);
+                                            runSettingInvoke(t, invoke("set_display_ip", { ip: newIp }), () => setLocalIp(previousIp), "settings_apply_failed");
                                         }}
                                     >
                                         {availableIps.map(ip => (
@@ -132,7 +141,7 @@ const FileTransferSettingsGroup = ({
                                         ))}
                                     </select>
                                 ) : (
-                                    <span>{localIp}</span>
+                                    <span>{localIp || t('not_set')}</span>
                                 )}
                             </div>
                         </div>
@@ -266,9 +275,14 @@ const FileTransferSettingsGroup = ({
                                             );
                                             if (selected) {
                                                 saveSetting('file_transfer_path', selected as string);
+                                                // saveSetting is fire-and-forget;
+                                                // re-read a few times so a slow
+                                                // save doesn't leave the old path
+                                                // on screen.
                                                 setTimeout(fetchEffectiveTransferPath, 100);
+                                                setTimeout(fetchEffectiveTransferPath, 600);
                                             }
-                                        } catch (e) { console.error(e); }
+                                        } catch (e) { reportSettingError(t, e, "open_failed"); }
                                     }}
                                 >
                                     {t('choose_path')}
@@ -281,10 +295,10 @@ const FileTransferSettingsGroup = ({
                                     if (!path) {
                                         try {
                                             path = await invoke<string>("get_active_file_transfer_path");
-                                        } catch (e) { console.error(e); }
+                                        } catch (e) { reportSettingError(t, e, "open_failed"); }
                                     }
                                     if (path) {
-                                        invoke("open_folder", { path }).catch(console.error);
+                                        runSettingInvoke(t, invoke("open_folder", { path }), undefined, "open_failed");
                                     }
                                 }}
                                 title={fileTransferPath || t('not_set')}

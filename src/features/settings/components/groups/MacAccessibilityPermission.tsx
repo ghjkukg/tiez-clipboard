@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import type { ComponentType, ReactNode } from "react";
 import { requestMacAccessibility } from "../../../../shared/lib/macAccessibility";
+import { reportSettingError } from "../../utils/settingError";
 
 interface LabelWithHintProps {
   label: string;
@@ -20,8 +21,11 @@ const MacAccessibilityPermission = ({ t, LabelWithHint }: MacAccessibilityPermis
   const [checking, setChecking] = useState(false);
   const [binaryPath, setBinaryPath] = useState("");
 
+  const checkedOnce = useRef(false);
   const refresh = useCallback(async () => {
-    setChecking(true);
+    // Only the first check shows "checking…": the 3s poll used to flip
+    // the row between checking/granted/authorize forever.
+    if (!checkedOnce.current) setChecking(true);
     try {
       const [ok, path] = await Promise.all([
         invoke<boolean>("check_macos_permissions"),
@@ -32,6 +36,7 @@ const MacAccessibilityPermission = ({ t, LabelWithHint }: MacAccessibilityPermis
     } catch {
       setGranted(false);
     } finally {
+      checkedOnce.current = true;
       setChecking(false);
     }
   }, []);
@@ -42,32 +47,37 @@ const MacAccessibilityPermission = ({ t, LabelWithHint }: MacAccessibilityPermis
       void refresh();
     }, 3000);
 
+    let disposed = false;
     let disposeFocus: (() => void) | undefined;
     getCurrentWindow()
       .onFocusChanged(({ payload: focused }) => {
         if (focused) void refresh();
       })
       .then((unlisten) => {
-        disposeFocus = unlisten;
+        if (disposed) unlisten();
+        else disposeFocus = unlisten;
       })
       .catch(() => undefined);
 
     return () => {
+      disposed = true;
       window.clearInterval(interval);
       disposeFocus?.();
     };
   }, [refresh]);
 
   const openSettings = async () => {
-    await requestMacAccessibility().catch(console.error);
+    await requestMacAccessibility().catch((error) =>
+      reportSettingError(t, error, "accessibility_settings_failed")
+    );
   };
 
   const copyBinaryPath = async () => {
     if (!binaryPath) return;
     try {
       await navigator.clipboard.writeText(binaryPath);
-    } catch {
-      console.error("Failed to copy accessibility binary path");
+    } catch (error) {
+      reportSettingError(t, error, "copy_failed");
     }
   };
 

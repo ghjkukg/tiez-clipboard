@@ -4,6 +4,7 @@ import { ChevronDown, ChevronRight } from "lucide-react";
 import { isMacPlatform, isWindowsPlatform } from "../../../../shared/lib/platform";
 import MacAccessibilityPermission from "./MacAccessibilityPermission";
 import { SettingRange, SettingSwitch } from "../SettingControls";
+import { reportSettingError } from "../../utils/settingError";
 
 interface LabelWithHintProps {
     label: string;
@@ -54,22 +55,6 @@ interface GeneralSettingsGroupProps {
     saveAppSetting: (key: string, val: string) => void;
 }
 
-const applyToggle = (
-    next: boolean,
-    setValue: (val: boolean) => void,
-    command: string,
-    args: Record<string, unknown>,
-    onSuccess?: () => void
-) => {
-    setValue(next);
-    invoke(command, args)
-        .then(() => onSuccess?.())
-        .catch((error) => {
-            setValue(!next);
-            console.error(`Failed to apply ${command}:`, error);
-        });
-};
-
 const playPreview = (kind: "copy" | "paste") => {
     invoke("play_preview_sound", { kind }).catch(console.error);
 };
@@ -115,7 +100,27 @@ const GeneralSettingsGroup = ({
     soundVolume,
     setSoundVolume,
     saveAppSetting
-}: GeneralSettingsGroupProps) => (
+}: GeneralSettingsGroupProps) => {
+    // Optimistic toggle: on backend rejection roll the switch back and
+    // say so, instead of it flipping itself back with no explanation.
+    const applyToggle = (
+        next: boolean,
+        setValue: (val: boolean) => void,
+        command: string,
+        args: Record<string, unknown>,
+        onSuccess?: () => void,
+        onError?: () => void
+    ) => {
+        setValue(next);
+        invoke(command, args)
+            .then(() => onSuccess?.())
+            .catch((error) => {
+                setValue(!next);
+                onError?.();
+                reportSettingError(t, error, "settings_apply_failed");
+            });
+    };
+    return (
     <div className={`settings-group ${collapsed ? 'collapsed' : ''}`}>
         <button type="button" className="group-header" aria-expanded={!collapsed} onClick={onToggle}>
             <h3>{t('general_settings')}</h3>
@@ -130,10 +135,13 @@ const GeneralSettingsGroup = ({
                         checked={autoStart}
                         onChange={(e) => {
                             const enabled = e.target.checked;
+                            const previousElevated = elevatedAutostart;
                             if (!enabled) {
                                 setElevatedAutostart(false);
                             }
-                            applyToggle(enabled, setAutoStart, "toggle_autostart", { enabled });
+                            applyToggle(enabled, setAutoStart, "toggle_autostart", { enabled }, undefined, () => {
+                                setElevatedAutostart(previousElevated);
+                            });
                         }}
                     />
                 </div>
@@ -183,7 +191,7 @@ const GeneralSettingsGroup = ({
                             className="settings-action-button"
                             onClick={() => {
                                 invoke("restart_as_admin").catch((error) => {
-                                    console.error("Failed to restart as administrator:", error);
+                                    reportSettingError(t, error, "settings_apply_failed");
                                 });
                             }}
                         >
@@ -424,6 +432,7 @@ const GeneralSettingsGroup = ({
             </div>
         )}
     </div>
-);
+    );
+};
 
 export default GeneralSettingsGroup;
