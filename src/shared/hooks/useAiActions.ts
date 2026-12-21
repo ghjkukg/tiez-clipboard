@@ -6,6 +6,7 @@ import { isTauriRuntime } from "../lib/tauriRuntime";
 import type { Dispatch, SetStateAction } from "react";
 import type { ClipboardEntry } from "../types";
 import type { AiProfile } from "../../features/settings/types";
+import { applyCopyPlugins, hasCopyHooks } from "../../features/plugins/pluginEngine";
 
 /** Room left for the original in a follow-up prompt (backend limit is 2000). */
 const SUPPLEMENT_ORIGINAL_LIMIT = 1200;
@@ -187,8 +188,13 @@ export const useAiActions = ({
     try {
       // ID zero prevents the backend from replacing this explicit text with
       // the saved entry. Copying a source/result does not trigger paste/delete.
+      // paste: false, so this is a copy: run onCopy once here (the backend
+      // does not re-run hooks for frontend invokes).
+      const copyContent = hasCopyHooks()
+        ? await applyCopyPlugins(content, { id: 0, contentType: "text" })
+        : content;
       await invoke("copy_to_clipboard", {
-        id: 0, content, contentType: "text", paste: false,
+        id: 0, content: copyContent, contentType: "text", paste: false,
         deleteAfterUse: false, pasteWithFormat: false, moveToTop: false
       });
       pushToast(t("ai_copied"), 1500);

@@ -1,10 +1,12 @@
-import { useCallback } from "react";
+import { useCallback, useRef } from "react";
 
 const EMPTY_TAG_SUGGESTIONS: string[] = [];
 import type { Dispatch, SetStateAction, MouseEvent, ReactNode } from "react";
 import type { DragControls } from "framer-motion";
 import ClipboardItem from "../../features/clipboard/components/ClipboardItem";
 import { isKeyboardSelectedItem } from "../../features/clipboard/lib/itemInteraction";
+import { ByteLruCache, estimateStringBytes } from "../lib/lruCache";
+import { toListPreviewEntry } from "../lib/previewText";
 import { hasSensitiveTag } from "../lib/sensitiveTags";
 import type { QuickPasteHint } from "../../features/clipboard/types";
 import type { ClipboardEntry } from "../types";
@@ -76,6 +78,44 @@ type RenderItemContent = (
   disableLayout?: boolean
 ) => ReactNode;
 
+type CopyTarget = Pick<ClipboardEntry, "id" | "content" | "content_type" | "is_pinned" | "tags">;
+
+type CopyHandlerEntry = {
+  handler: (withFormat?: boolean) => Promise<void> | undefined;
+  /**
+   * Target kept in the handler closure itself, for the two cases where the
+   * LRU below cannot be relied on at click time: a single target larger
+   * than the whole byte cap (never stored), and a backend-resolved media
+   * row whose metadata-only target may be evicted while still mounted.
+   * Null otherwise, so ordinary text content is pinned only by the LRU.
+   */
+  fallback: CopyTarget | null;
+};
+
+// Only the visible rows plus Virtuoso overscan can be clicked, so 500
+// targets is already generous; the byte cap is what bounds the pinning
+// that matters. A target holds a reference to the entry's content string,
+// so without a byte cap every row ever rendered kept its full content
+// resident after the entry left history — worst case a thousand image
+// data URLs. 4 MiB estimated (2 bytes per code unit) still holds ~500
+// ordinary list-length text targets, so the entry cap binds first there.
+const COPY_TARGET_MAX_ENTRIES = 500;
+const COPY_TARGET_MAX_BYTES = 4 * 1024 * 1024;
+
+const copyTargetBytes = (target: CopyTarget): number =>
+  128 +
+  estimateStringBytes(target.content) +
+  estimateStringBytes(target.content_type) +
+  (target.tags?.reduce((sum, tag) => sum + estimateStringBytes(tag) + 32, 0) ?? 0);
+
+// The backend reads these by id and the copy path blanks their content
+// before invoking (see invokeContentFor), and plugin transforms only run
+// on text types. Keeping an image's data URL in the target therefore
+// bought nothing and pinned the largest strings in the app; store "" and
+// let the id resolve it. id 0 has no backend row, so its content is the
+// only source and is kept (counted against the byte cap).
+const BACKEND_RESOLVED_CONTENT_TYPES = new Set(["image", "video", "file"]);
+
 export const useClipboardItemRenderer = ({
   privacyProtection,
   revealedIds,
@@ -124,6 +164,88 @@ export const useClipboardItemRenderer = ({
   applyAIResult,
   discardAIResult
 }: UseClipboardItemRendererOptions): { renderItemContent: RenderItemContent } => {
+  // ClipboardItem's memo comparator intentionally ignores callback identity,
+  // so an inline onCopy closure would go stale whenever copyToClipboard
+  // changes (paste/delete/move-to-top settings) without a compared prop
+  // changing. Hand each row a stable per-id handler instead: it reads the
+  // latest copyToClipboard and the latest entry snapshot for that id from
+  // refs, so memo can skip the re-render and the click still uses fresh data.
+  const copyToClipboardRef = useRef(copyToClipboard);
+  copyToClipboardRef.current = copyToClipboard;
+  const copyTargetsRef = useRef(
+    new ByteLruCache<number, CopyTarget>({
+      maxEntries: COPY_TARGET_MAX_ENTRIES,
+      maxBytes: COPY_TARGET_MAX_BYTES,
+      sizeOf: copyTargetBytes
+    })
+  );
+  // Handlers are bounded on their own LRU rather than pruned in lockstep
+  // with targets: an evicted handler is simply recreated on the row's next
+  // render (ClipboardItem's memo comparator ignores callback identity),
+  // and a mounted row keeps its closure either way.
+  const copyHandlersRef = useRef(
+    new ByteLruCache<number, CopyHandlerEntry>({
+      maxEntries: COPY_TARGET_MAX_ENTRIES,
+      maxBytes: COPY_TARGET_MAX_BYTES,
+      sizeOf: (entry) => 64 + (entry.fallback ? copyTargetBytes(entry.fallback) : 0)
+    })
+  );
+  const getOnCopy = useCallback((item: ClipboardEntry) => {
+    const backendResolved = item.id !== 0 && BACKEND_RESOLVED_CONTENT_TYPES.has(item.content_type);
+    const target: CopyTarget = {
+      id: item.id,
+      content: backendResolved ? "" : item.content,
+      content_type: item.content_type,
+      is_pinned: item.is_pinned,
+      tags: item.tags
+    };
+    // Inserting on every render also promotes, so LRU eviction drops
+    // off-screen rows first. False means this one target exceeds the
+    // whole byte cap and was not stored.
+    const stored = copyTargetsRef.current.set(item.id, target);
+
+    let entry = copyHandlersRef.current.get(item.id);
+    if (!entry) {
+      const itemId = item.id;
+      const created: CopyHandlerEntry = {
+        fallback: null,
+        handler: (withFormat?: boolean) => {
+          const current = copyTargetsRef.current.get(itemId) ?? created.fallback;
+          if (!current) return undefined;
+          return copyToClipboardRef.current(
+            current.id,
+            current.content,
+            current.content_type,
+            withFormat,
+            current.is_pinned,
+            current.tags || []
+          );
+        }
+      };
+      entry = created;
+    }
+
+    if (!stored) {
+      // Oversized single target: keep it only in this row's handler
+      // closure and out of the handler cache, so the mounted row can
+      // still copy it but nothing pins it after the row unmounts (the
+      // next render recreates the handler with the then-current target).
+      entry.fallback = target;
+      copyHandlersRef.current.delete(item.id);
+    } else {
+      // Media targets are metadata-only, so keeping one as the fallback
+      // costs almost nothing and a click still resolves by id even if
+      // the target was evicted while the row stayed mounted. Text gets
+      // no fallback: its content is pinned by the target LRU alone, and
+      // an evicted text row keeps the old no-op-until-re-render behavior
+      // rather than copying a blank through plugin transforms.
+      entry.fallback = backendResolved ? target : null;
+      // Re-insert to promote and re-account the fallback's bytes.
+      copyHandlersRef.current.set(item.id, entry);
+    }
+    return entry.handler;
+  }, []);
+
   const renderItemContent = useCallback(
     (item: ClipboardEntry, index: number, dragControls?: DragControls, disableLayout?: boolean) => {
       // With 隐藏隐私 off nothing is hidden, so there is nothing to reveal.
@@ -139,7 +261,9 @@ export const useClipboardItemRenderer = ({
         <ClipboardItem
           id={`clipboard-item-${item.id}`}
           key={item.id}
-          item={item}
+          // Bounded preview for the row; copy/drag/AI closures below keep
+          // using the original entry, so content is never truncated.
+          item={toListPreviewEntry(item)}
           navigationIndex={index}
           isSelected={isKeyboardSelectedItem(item.id, selectedItemId, isKeyboardMode) || item.id === searchTopHitId}
           isDetailFocused={detailFocusedId === item.id}
@@ -165,9 +289,7 @@ export const useClipboardItemRenderer = ({
           sensitiveMaskEmailDomain={sensitiveMaskEmailDomain}
           quickPasteHint={quickPasteHintsById[item.id]}
           onSelect={() => selectItemByIndex(index)}
-          onCopy={(withFormat) =>
-            copyToClipboard(item.id, item.content, item.content_type, withFormat, item.is_pinned, item.tags || [])
-          }
+          onCopy={getOnCopy(item)}
           onToggleReveal={(e) => {
             e.stopPropagation();
             setRevealedIds((prev) => {
@@ -281,7 +403,7 @@ export const useClipboardItemRenderer = ({
       aiEnabled,
       aiOptionsOpenId,
       setAiOptionsOpenId,
-      copyToClipboard,
+      getOnCopy,
       selectItemByIndex,
       setRevealedIds,
       openContent,

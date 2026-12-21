@@ -29,11 +29,10 @@ const pluginTransform = async (
   if (kind === "paste" ? !hasPasteHooks() : !hasCopyHooks()) return undefined;
   let full = content;
   if (id !== 0 && content.length >= 1990) {
-    try {
-      full = await invoke<string>("get_clipboard_content", { id });
-    } catch {
-      full = content;
-    }
+    // `content` is the 2000-char list preview. Transforming it and sending
+    // the result as contentOverride would paste a truncated text over the
+    // stored original, so a failed fetch aborts the copy instead.
+    full = await invoke<string>("get_clipboard_content", { id });
   }
   const meta = { id, contentType };
   const next = kind === "paste"
@@ -102,11 +101,14 @@ export const useClipboardActions = ({
           });
           setSearch("");
           // Out of the way so the user can paste where they want; a pinned
-          // window stays, so confirm instead.
+          // window stays, so confirm instead. The copy already succeeded:
+          // a failed hide must not surface as "copy failed".
           if (isWindowPinned) {
             pushToast(t("copied_to_clipboard"), 1500);
           } else {
-            await invoke("hide_window_cmd");
+            await invoke("hide_window_cmd").catch(() =>
+              pushToast(t("copied_to_clipboard"), 1500)
+            );
           }
           return;
         }
@@ -124,7 +126,11 @@ export const useClipboardActions = ({
           moveToTop: moveToTopAfterPaste
         });
 
-        if (moveToTopAfterPaste && !shouldDelete) {
+        if (shouldDelete) {
+          // Don't wait for the backend clipboard-changed round-trip: the
+          // pasted row would linger (and stay clickable) until it lands.
+          setHistory((prev) => prev.filter((item) => item.id !== id));
+        } else if (moveToTopAfterPaste) {
           const now = Date.now();
           setHistory((prev) =>
             prev.map((item) =>
