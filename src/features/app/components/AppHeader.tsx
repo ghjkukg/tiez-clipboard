@@ -186,9 +186,15 @@ const AppHeader = ({
         // Only drag on left click
         if (e.button !== 0) return;
 
-        // Don't drag if clicking on interactive elements
+        // Only the top bar drags the window. The search row (input padding,
+        // prompt/icon, type-filter gaps, tag dropdown, sort menu) used to
+        // fall through to startDragging()+preventDefault(), so clicks there
+        // were swallowed and the window moved instead of focusing/selecting.
         const target = e.target as HTMLElement;
-        if (target.closest('button, input, select, textarea, [role="button"]')) {
+        if (!target.closest('.header-top')) {
+          return;
+        }
+        if (target.closest('button, input, select, textarea, a, [role="button"], [role="menu"]')) {
           return;
         }
 
@@ -199,7 +205,7 @@ const AppHeader = ({
 
         // Prevent default and start dragging
         e.preventDefault();
-        getCurrentWindow().startDragging();
+        getCurrentWindow().startDragging().catch(() => { /* window gone / not draggable */ });
       }}
     >
       <div className="header-top">
@@ -243,7 +249,11 @@ const AppHeader = ({
             onClick={() => {
               const newVal = !isWindowPinned;
               setIsWindowPinned(newVal);
-              invoke("set_window_pinned", { pinned: newVal }).catch(console.error);
+              invoke("set_window_pinned", { pinned: newVal }).catch((err) => {
+                // Don't leave the icon claiming pinned when the window isn't.
+                console.error(err);
+                setIsWindowPinned(!newVal);
+              });
             }}
           >
             {isWindowPinned ? <PinOff size={16} /> : <Pin size={16} />}
@@ -301,7 +311,19 @@ const AppHeader = ({
           <div className="search-reveal-inner">
             <div className="search-container">
                 <div className="search-input-wrap">
-                  <div className="search-input-row">
+                  <div
+                    className="search-input-row"
+                    onMouseDown={(e) => {
+                      // Clicking the row's padding/prompt/icon should focus
+                      // the field like clicking the input itself.
+                      const target = e.target as HTMLElement;
+                      if (target.closest('button, input')) return;
+                      e.preventDefault();
+                      setShowTagFilter(true);
+                      setEditingTagsId(null);
+                      searchInputRef.current?.focus();
+                    }}
+                  >
                     <span className="search-prompt" aria-hidden="true">
                       {theme === "terminal" ? "➜" : "%"}
                     </span>
