@@ -180,7 +180,7 @@ describe("plugin API v2 (tray / capture / settings section)", () => {
     expect(state.trayItems[0].label).toBe("托盘项");
     expect(state.settingsSections).toHaveLength(1);
     const traySync = invokeMock.mock.calls.find((c: any[]) => c[0] === "set_plugin_tray_items");
-    expect(traySync?.[1].items).toEqual([{ id: "a.js:x", label: "托盘项" }]);
+    expect(traySync?.[1].items).toEqual([{ id: "plugin:a.js:x", label: "托盘项" }]);
   });
 
   it("reload with plugin disabled clears tray/sections and capture gate", async () => {
@@ -191,6 +191,30 @@ describe("plugin API v2 (tray / capture / settings section)", () => {
     expect(getPluginState().trayItems).toHaveLength(0);
     const gate = invokeMock.mock.calls.filter((c: any[]) => c[0] === "set_plugin_capture_active").pop();
     expect(gate?.[1].active).toBe(false);
+  });
+
+  it("system doors: search filter, list transform, toolbar, decorator, global hotkey sync", async () => {
+    const { applySearchFilters, applyListTransforms, decoratePluginItem } = await import("./pluginEngine");
+    setupPlugins({
+      "a.js": `
+        TieZ.registerSearchFilter(({ term }) => term === "bkxc" ? [{ id: 99, content_type: "text", content: "报销" }] : undefined);
+        TieZ.registerListTransform((items) => items.filter((i) => i.id !== 2));
+        TieZ.registerToolbarButton({ id: "tb", label: "工具", run: () => {} });
+        TieZ.registerItemDecorator((item) => item.id === 1 ? { badge: "★", color: "red" } : undefined);
+        TieZ.registerHotkey("Alt+Shift+P", () => {}, { global: true });
+        TieZ.registerHotkey("Ctrl+K", () => {});
+      `,
+    }, ["a.js"]);
+    const state = await loadPlugins();
+    const merged = await applySearchFilters("bkxc", [{ id: 1 } as any]);
+    expect(merged.map((i: any) => i.id)).toEqual([1, 99]);
+    const dedup = await applySearchFilters("bkxc", [{ id: 99 } as any]);
+    expect(dedup).toHaveLength(1);
+    expect((await applyListTransforms([{ id: 1 }, { id: 2 }] as any, "")).map((i: any) => i.id)).toEqual([1]);
+    expect(state.toolbarButtons).toHaveLength(1);
+    expect(decoratePluginItem({ id: 1 } as any)).toEqual([{ badge: "★", color: "red" }]);
+    const hkSync = invokeMock.mock.calls.find((c: any[]) => c[0] === "set_plugin_hotkeys");
+    expect(hkSync?.[1].items).toEqual([{ id: "a.js:Alt+Shift+P", combo: "Alt+Shift+P" }]);
   });
 
   it("onCapture: drop, modify, error isolation, timeout skip", async () => {
