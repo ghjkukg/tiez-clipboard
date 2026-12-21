@@ -59,18 +59,36 @@ fn quick_paste_index_from_vk(vk: u32) -> Option<usize> {
 }
 
 #[cfg(target_os = "windows")]
-fn quick_paste_modifier_from_settings() -> String {
+fn quick_paste_modifier_from_settings() -> &'static str {
+    // Runs for every key event system-wide inside a low-level hook: never
+    // block on the lock (a contended lock stalls input and Windows drops
+    // the hook) and never allocate.
     if let Some(handle) = GLOBAL_APP_HANDLE.get() {
         let settings = handle.state::<SettingsState>();
-        return settings
-            .quick_paste_modifier
-            .lock()
-            .unwrap()
-            .clone()
-            .to_ascii_lowercase();
+        if let Ok(modifier) = settings.quick_paste_modifier.try_lock() {
+            let modifier = modifier.trim();
+            return if modifier.eq_ignore_ascii_case("ctrl")
+                || modifier.eq_ignore_ascii_case("control")
+            {
+                "ctrl"
+            } else if modifier.eq_ignore_ascii_case("alt")
+                || modifier.eq_ignore_ascii_case("option")
+            {
+                "alt"
+            } else if modifier.eq_ignore_ascii_case("shift") {
+                "shift"
+            } else if modifier.eq_ignore_ascii_case("win")
+                || modifier.eq_ignore_ascii_case("super")
+                || modifier.eq_ignore_ascii_case("command")
+                || modifier.eq_ignore_ascii_case("meta")
+            {
+                "win"
+            } else {
+                "disabled"
+            };
+        }
     }
-
-    "disabled".to_string()
+    "disabled"
 }
 
 #[cfg(target_os = "windows")]
@@ -96,7 +114,7 @@ pub fn set_recording_mode(app_handle: AppHandle, enabled: bool) -> Result<(), St
     IS_RECORDING.store(enabled, Ordering::SeqCst);
     crate::global_state::CLIPBOARD_MONITOR_PAUSED.store(enabled, Ordering::Relaxed);
 
-    let mut ids = BLOCKED_HOTKEY_IDS.lock().unwrap();
+    let mut ids = BLOCKED_HOTKEY_IDS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
 
     #[cfg(target_os = "windows")]
     if enabled {
@@ -286,7 +304,7 @@ pub unsafe extern "system" fn keyboard_proc(
 
                 if is_down
                     && quick_paste_modifier_active(
-                        &quick_paste_modifier,
+                        quick_paste_modifier,
                         ctrl_down,
                         alt_down,
                         shift_down,
@@ -476,8 +494,16 @@ pub unsafe extern "system" fn mouse_proc(n_code: i32, w_param: WPARAM, l_param: 
 
             // Handle configured middle mouse hotkey
             if msg == WM_MBUTTONDOWN {
-                let current = HOTKEY_STRING.lock().unwrap().to_lowercase();
-                if current == "mousemiddle" || current == "mbutton" {
+                // try_lock + no unwrap: a panic or a contended lock inside
+                // the mouse hook aborts/stalls system-wide input.
+                let is_middle = HOTKEY_STRING
+                    .try_lock()
+                    .map(|current| {
+                        current.eq_ignore_ascii_case("mousemiddle")
+                            || current.eq_ignore_ascii_case("mbutton")
+                    })
+                    .unwrap_or(false);
+                if is_middle {
                     // Off the hook: after light mode the toggle rebuilds the
                     // WebView, and blocking here stalls every mouse event
                     // system-wide (Windows drops hooks that keep timing out).
