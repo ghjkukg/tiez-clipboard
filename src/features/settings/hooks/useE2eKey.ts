@@ -7,6 +7,7 @@ const CHANGED_EVENT = "tiez:e2e-key-changed";
 /** The end-to-end key (docs/E2E-ENCRYPTION.md); "" when encryption is off. */
 export const useE2eKey = () => {
   const [key, setKey] = useState("");
+  const [loadFailed, setLoadFailed] = useState(false);
 
   useEffect(() => {
     let alive = true;
@@ -15,7 +16,12 @@ export const useE2eKey = () => {
         .then((settings) => {
           if (alive) setKey(settings["e2e_key"] ?? "");
         })
-        .catch(() => {});
+        .catch((error) => {
+          // "" also means "encryption off" and hides the key panel, so a
+          // failed read must not look like that.
+          console.error("Failed to read e2e key state", error);
+          if (alive) setLoadFailed(true);
+        });
     }
     const onChange = (event: Event) => setKey((event as CustomEvent<string>).detail);
     window.addEventListener(CHANGED_EVENT, onChange);
@@ -30,5 +36,5 @@ export const useE2eKey = () => {
     window.dispatchEvent(new CustomEvent(CHANGED_EVENT, { detail: value }));
   }, []);
 
-  return { key, save };
+  return { key, save, loadFailed };
 };
