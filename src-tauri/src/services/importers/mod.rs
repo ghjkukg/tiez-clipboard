@@ -265,6 +265,52 @@ fn write_structured_metadata(
     .map_err(|error| error.to_string())
 }
 
+
+/// Duplicate lookup for import. Text types dedupe across text/code/url/
+/// rich_text with line endings normalized (same rule as capture dedup);
+/// the hash-only lookup used before also matched on hash alone, so a
+/// collision or a CRLF variant silently dropped a distinct clip.
+fn find_import_duplicate(
+    repo: &SqliteClipboardRepository,
+    destination: &Arc<Mutex<rusqlite::Connection>>,
+    candidate: &ImportCandidate,
+) -> Result<Option<i64>, String> {
+    if crate::database::is_text_type(&candidate.content_type) {
+        let conn = destination.lock().map_err(|error| error.to_string())?;
+        for id in repo.find_text_candidates_with_conn(&conn, &candidate.content)? {
+            if let Some((old, old_type, old_html)) =
+                repo.get_entry_content_with_html_with_conn(&conn, id)?
+            {
+                if !crate::database::is_text_type(&old_type) {
+                    continue;
+                }
+                let same_text = crate::services::clipboard::normalize_clipboard_line_endings(
+                    &candidate.content,
+                ) == crate::services::clipboard::normalize_clipboard_line_endings(&old);
+                if !same_text {
+                    continue;
+                }
+                if candidate.content_type == "rich_text" && old_type == "rich_text" {
+                    let same_html = match (&candidate.html_content, &old_html) {
+                        (None, None) => true,
+                        (Some(a), Some(b)) => {
+                            crate::services::clipboard::normalize_clipboard_line_endings(a)
+                                == crate::services::clipboard::normalize_clipboard_line_endings(b)
+                        }
+                        _ => false,
+                    };
+                    if !same_html {
+                        continue;
+                    }
+                }
+                return Ok(Some(id));
+            }
+        }
+        return Ok(None);
+    }
+    repo.get_entry_by_content(&candidate.content, Some(&candidate.content_type))
+}
+
 pub fn import_clipboard_data(
     destination: Arc<Mutex<rusqlite::Connection>>,
     data_dir: &Path,
@@ -331,6 +377,16 @@ where
         }
 
         for candidate in clip.candidates {
+            if candidate.content.trim().is_empty()
+                && candidate
+                    .html_content
+                    .as_deref()
+                    .map(|html| html.trim().is_empty())
+                    .unwrap_or(true)
+            {
+                report.unsupported += 1;
+                continue;
+            }
             let metadata = StructuredImportMetadata {
                 note: candidate.note.clone(),
                 item_hotkey: candidate.item_hotkey.clone(),
@@ -339,9 +395,16 @@ where
                 move_to_group_hotkey: candidate.move_to_group_hotkey.clone(),
                 move_to_group_hotkey_global: candidate.move_to_group_hotkey_global,
             };
-            let duplicate = repo
-                .get_entry_by_content(&candidate.content, Some(&candidate.content_type))
-                .unwrap_or(None);
+            // A failed lookup must not fall through to insert (that is how
+            // re-imports duplicated everything when the DB hiccuped).
+            let duplicate = match find_import_duplicate(&repo, &destination, &candidate) {
+                Ok(duplicate) => duplicate,
+                Err(error) => {
+                    report.failed += 1;
+                    add_warning(&mut report, format!("重复检查失败，已跳过该条目：{error}"));
+                    continue;
+                }
+            };
             if let Some(existing_id) = duplicate {
                 // Re-importing after favorites existed only as pins: mark the
                 // existing entry as favorite instead of dropping the flag.
